@@ -124,6 +124,8 @@ static func build(roster, board_length = 8, variant_name = "generated", rules = 
 		lines.append("promotionPawnTypes = " + pawns)
 		lines.append("enPassantTypes = " + pawns)
 	for extra in rules:  # per-mode rule lines, e.g. "blastOnCapture = true"
+		for e in enum_to_char:  # "{<piece enum>}" stands for that piece's letter
+			extra = extra.replace("{%d}" % e, enum_to_char[e])
 		lines.append(extra)
 
 	return {

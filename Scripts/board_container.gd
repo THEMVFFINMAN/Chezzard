@@ -83,7 +83,7 @@ func _exit_tree():
 var _gold_label: Label = null
 var _elo_bonus := 0  # floor effect (Sharp Mind), added to this battle's target
 
-# Floating "Floor X/10 — Gold: N" counter, shown only during a run.
+# Floating "Floor X/6 — Gold: N" counter, shown only during a run.
 func _setup_gold_hud():
 	if not RunState.in_run:
 		return
@@ -159,7 +159,7 @@ func _finish_game(won, text):
 		RunState.advance()
 		if RunState.is_complete():
 			RunState.in_run = false
-			_show_popup("Run Complete! You beat the Wizard.")
+			_show_popup("Run Complete! You beat Chezzard.")
 		else:
 			get_tree().change_scene_to_file("res://Scenes/shop.tscn")
 	else:
@@ -178,14 +178,16 @@ func _on_mode_chosen(vs_computer, mode_id, popup):
 
 
 # Start the current run floor: your army vs the floor's enemy. In test_mode,
-# this is a plain standard-army test battle instead -- not any specific
-# floor's themed enemy (dwarf army, Hamlet King's short pieces, etc.).
+# it's against whichever enemy the Test Shop has picked (default: a plain
+# standard army).
 func _start_run_battle():
 	var m = RunState.test_battle() if RunState.test_mode else RunState.current_battle()
+	if m.has("desc"):
+		_add_battle_note(m["name"], m["desc"], Color(1.0, 0.9, 0.6))
 	if RunState.test_mode:
 		if RunState.test_effect != "":
 			_apply_floor_effect(m, RunState.test_effect)
-	elif RunState.floor > 1:  # the first floor is always a plain battle
+	elif RunState.floor in RunState.WHEEL_FLOORS:
 		var wheel = CurseWheel.new()
 		wheel.slices = RunState.wheel_slices(m)
 		add_child(wheel)
@@ -205,16 +207,27 @@ func _apply_floor_effect(m, id):
 	var landed = RunState.apply_effect(m, id)
 	if e["kind"] == "none":
 		return
-	var layer = CanvasLayer.new()
-	add_child(layer)
+	_add_battle_note(e["name"], e["desc"] if landed else "Fizzled! (Cursebreaker)", CurseWheel.KIND_COLORS[e["kind"]][0].lightened(0.5))
+
+
+var _battle_notes: VBoxContainer = null
+
+# The enemy's rule and any wheel effect, stacked left of the board all battle.
+func _add_battle_note(title, desc, color):
+	if _battle_notes == null:
+		var layer = CanvasLayer.new()
+		add_child(layer)
+		_battle_notes = VBoxContainer.new()
+		_battle_notes.position = Vector2(16, 160)
+		_battle_notes.add_theme_constant_override("separation", 16)
+		layer.add_child(_battle_notes)
 	var label = Label.new()
-	label.text = "%s\n%s" % [e["name"], e["desc"] if landed else "Fizzled! (Cursebreaker)"]
-	label.position = Vector2(16, 160)
+	label.text = "%s\n%s" % [title, desc]
 	label.custom_minimum_size = Vector2(230, 0)
 	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	label.add_theme_font_size_override("font_size", 15)
-	label.add_theme_color_override("font_color", CurseWheel.KIND_COLORS[e["kind"]][0].lightened(0.5))
-	layer.add_child(label)
+	label.add_theme_color_override("font_color", color)
+	_battle_notes.add_child(label)
 
 
 # Build and launch a battle from a mode/battle config dict.
@@ -408,6 +421,11 @@ func _on_engine_line(line: String) -> void:
 				return  # no legal move (mate/stalemate) — game-over/cascade handles it
 			thread_timer.start()
 			await thread_timer.timeout
+
+			var winning = board.third_check_move()
+			if not winning.is_empty():
+				board.call_deferred("move", winning[0], winning[1])
+				return
 
 			# Necromancer drop, e.g. "Q@d4": a piece from the hand, not a move.
 			var best = line.split(" ")[1]

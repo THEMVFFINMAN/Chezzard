@@ -243,25 +243,32 @@ func _render_queue_builder() -> void:
 				RunState.relics.erase(id))
 		list.add_child(cb)
 
-	# Force one of Chezzard's wheel effects onto the test battle.
-	var effect_row = HBoxContainer.new()
-	offers_box.add_child(effect_row)
-	_text(effect_row, "Curse for the test battle:", 16)
-	var pick = OptionButton.new()
-	pick.add_item("None")
-	pick.set_item_metadata(0, "")
-	for id in Globals.EFFECTS:
-		pick.add_item(Globals.EFFECTS[id]["name"])
-		pick.set_item_metadata(pick.item_count - 1, id)
-		if id == RunState.test_effect:
-			pick.select(pick.item_count - 1)
-	pick.item_selected.connect(func(i): RunState.test_effect = pick.get_item_metadata(i))
-	effect_row.add_child(pick)
+	# Pick the test battle's enemy, and force a wheel effect onto it.
+	_test_picker("Enemy for the test battle:", "Standard army", Globals.ENEMIES, RunState.test_enemy,
+		func(id): RunState.test_enemy = id)
+	_test_picker("Curse for the test battle:", "None", Globals.EFFECTS, RunState.test_effect,
+		func(id): RunState.test_effect = id)
 
 	var start_btn = Button.new()
 	start_btn.text = "Start Testing"
 	start_btn.pressed.connect(_on_start_testing_pressed)
 	offers_box.add_child(start_btn)
+
+
+func _test_picker(title: String, none_text: String, table: Dictionary, current: String, on_pick: Callable) -> void:
+	var row = HBoxContainer.new()
+	offers_box.add_child(row)
+	_text(row, title, 16)
+	var pick = OptionButton.new()
+	pick.add_item(none_text)
+	pick.set_item_metadata(0, "")
+	for id in table:
+		pick.add_item(table[id]["name"])
+		pick.set_item_metadata(pick.item_count - 1, id)
+		if id == current:
+			pick.select(pick.item_count - 1)
+	pick.item_selected.connect(func(i): on_pick.call(pick.get_item_metadata(i)))
+	row.add_child(pick)
 
 
 func _on_start_testing_pressed() -> void:
@@ -922,7 +929,7 @@ func _render_shelf(col: VBoxContainer) -> void:
 		var r = Globals.RELICS[_relic]
 		_face(row, r["name"], "Relic", r["desc"], "relic", r["cost"], _on_relic_pressed)
 
-	var next = _button(col, "Next floor: %s" % RunState._floor_config(RunState.floor)["name"], _on_next_floor_pressed)
+	var next = _button(col, "Next floor", _on_next_floor_pressed)
 	next.name = "NextFloor"
 	next.custom_minimum_size = Vector2(0, 44)
 

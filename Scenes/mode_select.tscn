@@ -97,6 +97,32 @@ text = "Computer (AI)"
 [node name="RunSep" type="HSeparator" parent="CenterContainer/Panel/VBox"]
 layout_mode = 2
 
+[node name="DifficultyLabel" type="Label" parent="CenterContainer/Panel/VBox"]
+layout_mode = 2
+text = "Run difficulty:"
+horizontal_alignment = 1
+
+[node name="DifficultyOption" type="OptionButton" parent="CenterContainer/Panel/VBox"]
+custom_minimum_size = Vector2(260, 36)
+layout_mode = 2
+
+[node name="EloRow" type="HBoxContainer" parent="CenterContainer/Panel/VBox"]
+layout_mode = 2
+visible = false
+theme_override_constants/separation = 8
+
+[node name="EloLabel" type="Label" parent="CenterContainer/Panel/VBox/EloRow"]
+layout_mode = 2
+text = "Final floor Elo:"
+
+[node name="Elo" type="SpinBox" parent="CenterContainer/Panel/VBox/EloRow"]
+custom_minimum_size = Vector2(90, 0)
+layout_mode = 2
+min_value = 500.0
+max_value = 2850.0
+step = 50.0
+value = 1200.0
+
 [node name="StartRun" type="Button" parent="CenterContainer/Panel/VBox"]
 custom_minimum_size = Vector2(180, 44)
 layout_mode = 2

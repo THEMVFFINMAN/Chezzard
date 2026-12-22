@@ -101,14 +101,9 @@ var player_white
 # own blast on the client board so our board_array/FEN stay in sync with
 # what the engine thinks happened; see the _exploding consumption in move().
 @export var blast_on_capture := false
-# Petrified: queen/rook/bishop/knight (not king, not pawn) turn into an
-# immobile wall right after capturing. See the _petrifying consumption in
-# move() for the actual conversion.
+# Petrified: every piece except royals and pawns turns into an immobile wall
+# right after capturing. See the _petrifying consumption in move().
 @export var petrified_mode := false
-const PETRIFY_TYPES = [
-	Globals.Piece_Type_ENUMs.QUEEN, Globals.Piece_Type_ENUMs.ROOK,
-	Globals.Piece_Type_ENUMs.BISHOP, Globals.Piece_Type_ENUMs.KNIGHT,
-]
 var _petrifying = null
 
 # Atomic (per-piece modifier, Custom mode): a piece flagged "atomic" that
@@ -169,6 +164,7 @@ var undo_charges_remaining := -1
 var unroyal := false
 var head_of_snake_white := false
 var head_of_snake_black := false
+var stone_kings := false  # Rat King: a mated king turns to stone until only one is left
 # King of the Hill / King Race: both end the game via the engine's own
 # "flag reached" rule, not checkmate, which doesn't reduce legal moves to
 # zero -- so the normal perft-based game-over detection never fires for
@@ -932,6 +928,8 @@ func check_game_over(in_check):
 	if this_side_has_head_of_snake and _crown_next_royal():
 		Globals.dprint("[game_over] head of snake: royalty passed to a new piece, game continues")
 		return
+	if stone_kings and _petrify_mated_royal():
+		return
 	# Stalemate is a draw — except in head-of-snake, where reaching here means a
 	# side is truly finished (mated and out of heads, or the player mated).
 	var draw = (not in_check) and not this_side_has_head_of_snake
@@ -1132,7 +1130,7 @@ func _award_win_once(winner_white):
 	win_awarded = true
 	player_won = (winner_white == player_white)
 	if player_won:
-		var amount = 50 + 10 * RunState.floor
+		var amount = 75 + 15 * RunState.floor
 		if RunState.has_relic("merchants_scale"):
 			amount = int(round(amount * 1.5))  # Merchant's Scale relic
 		if RunState.has_relic("executioner") and _mate_by_pawn:
@@ -1161,7 +1159,7 @@ func _check_unroyal_win():
 			return true
 	return false
 
-# Atomic (blast_on_capture): a side's PSEUDOKING can be destroyed directly by
+# Atomic (blast_on_capture): a side's royal can be destroyed directly by
 # a nearby explosion with no "check" ever involved -- check_game_over()'s
 # perft/in_check-based win-vs-draw split has no way to tell that apart from a
 # genuine stalemate (confirmed: blowing up the enemy king gave a Draw).
@@ -1170,13 +1168,7 @@ func _check_atomic_win():
 	if game_over_emitted:
 		return false
 	for white in [true, false]:
-		var grp = "white_pieces" if white else "black_pieces"
-		var has_king = false
-		for p in get_tree().get_nodes_in_group(grp):
-			if not p.dead and p.piece_type == Globals.Piece_Type_ENUMs.PSEUDOKING:
-				has_king = true
-				break
-		if not has_king:
+		if _royals(white).is_empty():
 			Globals.dprint("[atomic] %s has no king left -> game over" % ("white" if white else "black"))
 			game_over_emitted = true
 			_award_win_once(not white)  # this side's king was blown up -> the other won
@@ -1184,7 +1176,7 @@ func _check_atomic_win():
 			return true
 	return false
 
-# King of the Hill: a KING sitting on d4/e4/d5/e5 wins immediately. This is
+# King of the Hill: a royal piece sitting on d4/e4/d5/e5 wins immediately. This is
 # an engine "flag reached" rule, not checkmate, so it does NOT reduce legal
 # moves to zero -- the normal perft-based check_game_over() never fires for
 # it, hence this separate, direct, client-side check every turn.
@@ -1195,7 +1187,7 @@ func _check_koth_win():
 	for white in [true, false]:
 		var grp = "white_pieces" if white else "black_pieces"
 		for p in get_tree().get_nodes_in_group(grp):
-			if not p.dead and p.piece_type == Globals.Piece_Type_ENUMs.KING and p.chess_position in _KOTH_HILL:
+			if not p.dead and Globals.is_royal(p.piece_type) and p.chess_position in _KOTH_HILL:
 				Globals.dprint("[koth] %s king reached the hill (%s) -> game over" % ["white" if white else "black", p.chess_position])
 				game_over_emitted = true
 				_award_win_once(white)
@@ -1268,16 +1260,40 @@ func _shatter_brittle_target():
 # scanning the mated side's back rank forward. False if no piece is left to crown.
 func _crown_next_royal():
 	var white = white_to_move  # the checkmated side (to move, no legal moves)
-	var old_royal = _find_royal(white)
-	if old_royal != null:
-		get_square(old_royal.chess_position).has_piece = false
-		old_royal.delete_self()
 	var next = _next_crownable(white)
+	var old_royal = _find_royal(white)
 	if next == null:
+		if old_royal != null:
+			get_square(old_royal.chess_position).has_piece = false
+			old_royal.delete_self()
 		return false
-	next.piece_type = Globals.Piece_Type_ENUMs.KING
-	next.get_node("Sprite2D").play(("white_" if white else "black_") + "king")
-	get_square(next.chess_position).piece_type = Globals.Piece_Type_ENUMs.KING
+	var crown = {"old": old_royal, "next": next, "from": next.piece_type, "type": Globals.Piece_Type_ENUMs.KING,
+		"king_moved": white_king_moved if white else black_king_moved}
+	_change_royal(crown)
+	return true
+
+# Rat King: a mated king turns to stone and its side plays on with the rest.
+# If the next king is stuck too, the mate check that follows takes that one as well.
+func _petrify_mated_royal():
+	var white = white_to_move
+	var royals = _royals(white)
+	if royals.size() < 2:
+		return false  # the last one: a real checkmate
+	for r in royals:
+		if _is_attacked(r):
+			flash_message("One of the kings turns to stone!")
+			_change_royal({"old": null, "next": r, "from": r.piece_type, "type": Globals.Piece_Type_ENUMs.WALL,
+				"king_moved": white_king_moved if white else black_king_moved})
+			return true
+	return false  # nobody attacked: a stalemate
+
+# Apply a crowning / petrified king after a mate, and let the mated side move again.
+func _change_royal(crown):
+	_apply_crown(crown)
+	if not moves.is_empty():
+		# On the mating move, so undo can give the head back. A list, since the
+		# next head can already be mated where it stands.
+		moves.back().get_or_add("crowned", []).append(crown)
 	for p in get_tree().get_nodes_in_group("pieces"):
 		p.legal_moves = []
 	# Re-sync and hand the turn back to the enemy so its new head actually plays.
@@ -1285,12 +1301,42 @@ func _crown_next_royal():
 	top_level.send_to_stockfish("go depth 10")
 	top_level.send_to_stockfish("eval")
 	top_level.perft()
-	return true
+
+func _apply_crown(crown):
+	var next = crown["next"]
+	if crown["old"] != null:
+		get_square(crown["old"].chess_position).has_piece = false
+		crown["old"].delete_self()
+	_set_piece_type(next, crown["type"])
+	if next.white:  # the new king never castles
+		white_king_moved = true
+	else:
+		black_king_moved = true
+
+func _revert_crown(crown):
+	var next = crown["next"]
+	_set_piece_type(next, crown["from"])
+	if crown["old"] != null:
+		_revive(crown["old"])
+	if next.white:
+		white_king_moved = crown["king_moved"]
+	else:
+		black_king_moved = crown["king_moved"]
+
+# Undo a death that wasn't an ordinary capture: back on the square it died on.
+func _revive(piece):
+	piece.dead = false
+	piece.global_position = piece.dead_position
+	captured_pieces.erase(piece)
+	var sq = get_square(piece.chess_position)
+	sq.has_piece = true
+	sq.piece_type = piece.piece_type
+	sq.white = piece.white
 
 func _find_royal(white):
 	var grp = "white_pieces" if white else "black_pieces"
 	for p in get_tree().get_nodes_in_group(grp):
-		if not p.dead and (p.piece_type == Globals.Piece_Type_ENUMs.PRINCE or p.piece_type == Globals.Piece_Type_ENUMs.KING):
+		if not p.dead and Globals.is_royal(p.piece_type):
 			return p
 	return null
 
@@ -1300,15 +1346,14 @@ func _next_crownable(white):
 		for f in range(width):
 			var p = get_piece(str(possible_letters[f]) + str(r))
 			if p != null and not p.dead and p.white == white \
-					and p.piece_type != Globals.Piece_Type_ENUMs.PRINCE \
-					and p.piece_type != Globals.Piece_Type_ENUMs.KING:
+					and not Globals.is_royal(p.piece_type) and not _is_wall_piece(p):
 				return p
 	return null
 
 # Atomic blast: destroys every non-pawn piece (either colour) on the 8 squares
 # around center_sq. Pawns are immune to the blast (same as real Atomic chess),
-# though they still die normally if directly captured. Returns the list of
-# squares that were cleared, for logging only.
+# though they still die normally if directly captured. So are iron/stone pieces
+# and walls, which the engine sees as "*" squares. Returns the destroyed pieces.
 func _explode_adjacent(center_sq):
 	var cf = possible_letters.find(center_sq[0])
 	var cr = int(center_sq.substr(1))
@@ -1323,10 +1368,10 @@ func _explode_adjacent(center_sq):
 				continue
 			var sq = possible_letters[nf] + str(nr)
 			var p = get_piece(sq)
-			if p != null and not p.dead and not Globals.is_pawn_type(p.piece_type):
+			if p != null and not p.dead and not Globals.is_pawn_type(p.piece_type) and not _is_wall_piece(p):
 				get_square(sq).has_piece = false
 				p.delete_self()
-				cleared.append(sq)
+				cleared.append(p)
 	return cleared
 
 # Zombie respawn: `captured` comes back one rung down Globals'
@@ -1540,6 +1585,31 @@ func register_check(by_white):
 		_award_win_once(false)
 		three_check_won.emit(false)
 		
+# The Duelist: a move by the side to move that gives its winning third check, as
+# [from, to], or [] if there is none. The engine only counts checks against a
+# literal KING, so on its own it never goes for the last one against a Prince.
+func third_check_move():
+	if not three_check or (white_checks if white_to_move else black_checks) != 2:
+		return []
+	for p in get_tree().get_nodes_in_group("white_pieces" if white_to_move else "black_pieces"):
+		if p.dead:
+			continue
+		var from = p.chess_position
+		for to in p.legal_moves:
+			# Try it on the board, look for check, and put everything back.
+			var to_square = get_square(to)
+			var was_occupied = to_square.has_piece
+			get_square(from).has_piece = false
+			to_square.has_piece = true
+			p.chess_position = to
+			var checks = _royal_attacked(not white_to_move)
+			p.chess_position = from
+			to_square.has_piece = was_occupied
+			get_square(from).has_piece = true
+			if checks:
+				return [from, to]
+	return []
+
 func move(previous_chess_position, chess_position):
 	redo_moves.clear()
 
@@ -1625,10 +1695,10 @@ func move(previous_chess_position, chess_position):
 			if captured.has_modifier("martyr"):
 				_martyr_killing = piece_to_move
 			# Petrify-on-capture: either the whole-game Petrified mode rule
-			# (queen/rook/bishop/knight only), or an individual piece flagged
+			# (everything but royals and pawns), or an individual piece flagged
 			# with the "petrify" modifier (any piece type, any mode -- the
 			# same per-piece-tag pattern as racist/time1/double).
-			var mode_petrifies = petrified_mode and piece_to_move.piece_type in PETRIFY_TYPES
+			var mode_petrifies = petrified_mode and not Globals.is_royal(piece_to_move.piece_type) and not Globals.is_pawn_type(piece_to_move.piece_type)
 			var piece_petrifies = piece_to_move.has_modifier("petrify")
 			if mode_petrifies or piece_petrifies:
 				Globals.dprint("[petrified] capture by %s at %s petrifies it (mode_rule=%s, piece_flag=%s)" % [Globals.give_piece_name_from_piece_type(piece_to_move.piece_type), chess_position, mode_petrifies, piece_petrifies])
@@ -1810,12 +1880,11 @@ func move(previous_chess_position, chess_position):
 		piece_to_move.get_node("Sprite2D").play(("white_" if piece_to_move.white else "black_") + "wall")
 
 	# Atomic: the capturer + every adjacent non-pawn piece (either colour) are
-	# destroyed. No undo support -- undoing an atomic capture does not bring
-	# the exploded pieces back (placeholder, same spirit as the petrify badge).
+	# destroyed. Recorded so undo can bring them all back.
 	if not broke and _exploding == piece_to_move:
 		_exploding = null
 		var blown_up = _explode_adjacent(chess_position)
-		Globals.dprint("[atomic] %s at %s explodes, also destroying %s" % [Globals.give_piece_name_from_piece_type(piece_to_move.piece_type), chess_position, blown_up])
+		Globals.dprint("[atomic] %s at %s explodes, also destroying %s" % [Globals.give_piece_name_from_piece_type(piece_to_move.piece_type), chess_position, blown_up.map(func(p): return p.chess_position)])
 		record["atomic_exploded"] = blown_up
 		get_square(chess_position).has_piece = false
 		piece_to_move.delete_self()
@@ -2219,7 +2288,9 @@ func _update_hand_label():
 		var layer = CanvasLayer.new()
 		_hand_label = Label.new()
 		_hand_label.position = Vector2(16, 84)
-		_hand_label.add_theme_font_size_override("font_size", 20)
+		_hand_label.custom_minimum_size = Vector2(240, 0)
+		_hand_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_hand_label.add_theme_font_size_override("font_size", 15)
 		add_child(layer)
 		layer.add_child(_hand_label)
 	_hand_label.visible = true
@@ -2230,7 +2301,7 @@ func _update_hand_label():
 	var parts = []
 	for n in counts:
 		parts.append(n if counts[n] == 1 else "%s x%d" % [n, counts[n]])
-	_hand_label.text = "Necromancer's hand: " + (", ".join(parts) if parts.size() > 0 else "(empty)")
+	_hand_label.text = "In his hand: " + (", ".join(parts) if parts.size() > 0 else "(empty)")
 
 func _is_promotion_rank(pos, is_white):
 	var rank = int(pos.substr(1, pos.length() - 1))
@@ -2436,6 +2507,24 @@ func redo_individual_move():
 		redo_piece.get_node("Sprite2D").play(("white_" if redo_piece.white else "black_") + "wall")
 		current_square.piece_type = Globals.Piece_Type_ENUMs.WALL
 	
+	for crown in record.get("crowned", []):
+		_apply_crown(crown)
+
+	# Redo a capture that also killed the capturer (and whatever a blast took).
+	if record.get("glass_broke", false) or record.get("martyr_killed", false) or record.has("atomic_exploded"):
+		for p in record.get("atomic_exploded", []):
+			get_square(p.chess_position).has_piece = false
+			p.delete_self()
+		current_square.has_piece = false
+		redo_piece.global_position = current_square.global_position + current_square.get_node("CollisionShape2D").shape.extents
+		redo_piece.delete_self()
+		redo_steps_remaining -= 1
+		if redo_steps_remaining > 0 and redo_moves.size() > 0:
+			call_deferred("redo_individual_move")
+		else:
+			call_deferred("undo_done")
+		return
+
 	redo_steps_remaining -= 1
 
 	var tween = get_tree().create_tween()
@@ -2511,7 +2600,13 @@ func undo_individual_move():
 	if record.get("recalled", false):
 		undo_piece.recall_used = false
 		undo_piece.queue_redraw()
-	if record.get("glass_broke", false) or record.get("martyr_killed", false):  # the capturer died too -- bring it back
+	var crowns = record.get("crowned", []).duplicate()
+	crowns.reverse()
+	for crown in crowns:
+		_revert_crown(crown)
+	for p in record.get("atomic_exploded", []):
+		_revive(p)
+	if record.get("glass_broke", false) or record.get("martyr_killed", false) or record.has("atomic_exploded"):  # the capturer died too -- bring it back
 		undo_piece.dead = false
 		captured_pieces.erase(undo_piece)
 	var previous_square = record["from_square"]

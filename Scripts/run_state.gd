@@ -1,10 +1,11 @@
 extends Node
 
-# Run-wide state: a persistent army, gold, and a 10-floor climb. Drives the
+# Run-wide state: a persistent army, gold, and a 6-floor climb. Drives the
 # roguelike loop — board_container reads current_battle(); the shop edits army.
 signal gold_changed(total)
 
-const FLOOR_COUNT = 10
+const FLOOR_COUNT = 6
+const WHEEL_FLOORS = [3, 5]  # floors where Chezzard spins his wheel first
 
 var gold := 0
 var floor := 0
@@ -13,6 +14,8 @@ var lost_origins := []     # army start-squares lost permanently (e.g. blood dea
 var army := {}             # persistent white layout { rank: [cells] }
 var relics := []           # owned relic ids (run-wide passives, see Globals.RELICS)
 var test_mode := false     # debug: shop shows every card/relic, no rolling/filtering, repeat buys allowed
+var enemies := []          # this run's Globals.ENEMIES ids, one per floor
+var test_enemy := ""       # debug: Globals.ENEMIES id the Test Shop's battle is against
 var test_effect := ""      # debug: Globals.EFFECTS id forced onto the Test Shop's battle
 var test_hotseat := false  # debug: next battle is human-vs-human instead of vs the AI
 var veteran_kills := {}    # army origin square -> captures made by a "veteran" piece this run
@@ -22,11 +25,28 @@ var dice_used_floor := -1  # Loaded Dice: the floor whose shop already used its 
 
 # --- AI difficulty (Elo) ---
 # A player preference, not run state -- deliberately NOT reset by start_run()/
-# start_test_shop(), same as a settings value would persist across runs. No
-# picker UI yet (see Globals.ELO_TIERS); these just need to already work once
-# one exists. "manual" reads manual_elo instead of an ELO_TIERS entry.
+# start_test_shop(). Picked on the start screen (mode_select.gd) and kept in
+# SETTINGS_PATH. "manual" reads manual_elo instead of an ELO_TIERS entry.
+const SETTINGS_PATH = "user://settings.cfg"
 var difficulty_tier := "intermediate"  # a Globals.ELO_TIERS key, or "manual"
 var manual_elo := 1200                 # only read when difficulty_tier == "manual"
+
+
+func _ready():
+	var cfg = ConfigFile.new()
+	if cfg.load(SETTINGS_PATH) != OK:
+		return  # first launch -- keep the defaults
+	var tier = cfg.get_value("run", "difficulty_tier", difficulty_tier)
+	if tier == "manual" or Globals.ELO_TIERS.has(tier):
+		difficulty_tier = tier
+	manual_elo = elo_to_uci_elo(int(cfg.get_value("run", "manual_elo", manual_elo)))
+
+
+func save_settings():
+	var cfg = ConfigFile.new()
+	cfg.set_value("run", "difficulty_tier", difficulty_tier)
+	cfg.set_value("run", "manual_elo", manual_elo)
+	cfg.save(SETTINGS_PATH)
 
 
 func start_run():
@@ -42,6 +62,7 @@ func start_run():
 	twins = {}
 	dice_used_floor = -1
 	army = _default_army()
+	enemies = _roll_enemies()
 	gold_changed.emit(gold)
 
 
@@ -66,6 +87,7 @@ func start_test_shop():
 	twins = {}
 	dice_used_floor = -1
 	army = _default_army()
+	enemies = _roll_enemies()
 	gold_changed.emit(gold)
 
 
@@ -192,44 +214,102 @@ func add_pawn(rank, file):
 	army[rank][file] = Globals.Piece_Type_ENUMs.SHORTPAWN
 
 
+# Hamlet King first, Chezzard last, and a random draw (no repeats) in between.
+func _roll_enemies():
+	var pool = Globals.ENEMIES.keys()
+	pool.erase("hamlet_king")
+	pool.erase("chezzard")
+	pool.shuffle()
+	return ["hamlet_king"] + pool.slice(0, FLOOR_COUNT - 2) + ["chezzard"]
+
+
 # Battle config for the current floor: your army vs the floor's enemy.
 func current_battle():
-	var f = _floor_config(floor)
-	var cfg = {
-		"generated": true,
-		"layout": {"white": _army_layout(), "black": f["enemy"]},
-		"rules": f.get("rules", []),
-		"royal_count": f.get("royal_count", 1),
-		# apply_config() reads the per-side keys, not a single "head_of_snake";
-		# a floor setting it gets it on both sides.
-		"head_of_snake_white": f.get("head_of_snake", false),
-		"head_of_snake_black": f.get("head_of_snake", false),
-		"unroyal": f.get("unroyal", false),
-		"three_check": f.get("three_check", false),
-		"name": f.get("name", "Floor %d" % floor),
-	}
+	var cfg = enemy_battle(enemies[floor - 1])
 	_apply_relic_battle_effects(cfg)
 	return cfg
 
 
-# Debug/testing: your current (test) army vs. a plain, standard full army --
-# deliberately NOT _floor_config()/current_battle(), since testing upgrades
-# isn't simulating any particular floor (dwarf army, Hamlet King's short
-# pieces, etc.) -- it's just "does this piece move right against a normal
-# opponent." Used for both "Next Floor" and "Test vs Human" while test_mode.
-func test_battle():
+# An enemy's own mode (rules + army) with your run army in place of White's.
+func enemy_battle(id):
 	var E = Globals.Piece_Type_ENUMs
-	var cfg = {
-		"generated": true,
-		"layout": {
-			"white": _army_layout(),
-			"black": {
-				8: [E.ROOK, E.KNIGHT, E.BISHOP, E.QUEEN, E.KING, E.BISHOP, E.KNIGHT, E.ROOK],
-				7: E.PAWN,
-			},
-		},
-		"name": "Test Battle",
+	var enemy = Globals.ENEMIES[id]
+	var cfg = GameModes.get_mode(enemy["mode"]).duplicate(true)
+	cfg["layout"] = {
+		"white": _army_layout(),
+		"black": cfg.get("layout", GameModes.default_layout())["black"],
 	}
+	cfg["generated"] = true
+	cfg.erase("variant")  # the bundled variants don't know your army's pieces
+	cfg["name"] = enemy["name"]
+	cfg["desc"] = enemy["desc"]
+	match id:
+		"duelist":
+			cfg["rules"] = ["checkCounting = true"]
+		"mountain_king":
+			cfg["rules"] = [
+				"flagPieceWhite = {%d}" % _army_royal(), "flagPieceBlack = {%d}" % E.KING,
+				"flagRegionWhite = d4 e4 d5 e5", "flagRegionBlack = d4 e4 d5 e5",
+			]
+		"rat_king":
+			cfg["layout"]["black"] = GameModes._kings_layout(1, 3)["black"]
+			cfg["royal_count"] = 3
+		"hydra":
+			cfg["head_of_snake_white"] = false
+			cfg["head_of_snake_black"] = true
+		"bomber":
+			_match_bomber_royals(cfg)
+		"chezzard":
+			# Placeholder army until he gets rules of his own.
+			cfg["layout"]["black"] = {
+				8: [E.ROOK, E.KNIGHT, E.ARCHBISHOP, E.QUEEN, E.KING, E.ARCHBISHOP, E.KNIGHT, E.ROOK],
+				7: E.PAWN,
+			}
+			cfg["draws_favor_black"] = true
+	return cfg
+
+
+# The piece type your army's king is right now (Prince, King, Royal Rook...).
+func _army_royal():
+	for slot in army_slots():
+		if Globals.is_royal(slot["piece"]):
+			return slot["piece"]
+	return Globals.Piece_Type_ENUMs.PRINCE
+
+
+# With blastOnCapture the engine calls a side extinct if it lacks ANY royal type
+# in the variant, so both sides need the same one: the Bomber copies yours. It
+# also refuses a literal KING, so that becomes the identical PSEUDOKING.
+func _match_bomber_royals(cfg):
+	var E = Globals.Piece_Type_ENUMs
+	var royal = _army_royal()
+	if royal == E.KING:
+		royal = E.PSEUDOKING
+		var white = cfg["layout"]["white"]
+		for rank in white:
+			for f in white[rank].size():
+				var cell = white[rank][f]
+				if cell is Dictionary and cell["piece"] == E.KING:
+					white[rank][f] = cell.duplicate()
+					white[rank][f]["piece"] = royal
+				elif not (cell is Dictionary) and cell == E.KING:
+					white[rank][f] = royal
+	cfg["layout"]["black"][8][4] = royal
+
+
+# Debug/testing: your current (test) army vs. the enemy picked in the Test Shop,
+# or a plain standard army if none is. Used for both "Next Floor" and "Test vs
+# Human" while test_mode.
+func test_battle():
+	var cfg
+	if test_enemy != "":
+		cfg = enemy_battle(test_enemy)
+	else:
+		cfg = {
+			"generated": true,
+			"layout": {"white": _army_layout(), "black": GameModes.default_layout()["black"]},
+			"name": "Test Battle",
+		}
 	_apply_relic_battle_effects(cfg)
 	return cfg
 
@@ -271,6 +351,10 @@ func wheel_slices(cfg):
 func _effect_eligible(id, cfg):
 	var E = Globals.Piece_Type_ENUMs
 	var back = cfg["layout"]["white"].get(1, [])
+	var enemy_back = cfg["layout"]["black"].get(8, [])
+	if not (enemy_back is Array):
+		enemy_back = []  # a rank of pawns (Goblin Horde)
+	var one_king = E.KING in enemy_back and enemy_back.filter(func(t): return t != null and Globals.is_royal(t)).size() == 1
 	var types = []
 	for rank in cfg["layout"]["white"]:
 		for cell in cfg["layout"]["white"][rank]:
@@ -280,13 +364,17 @@ func _effect_eligible(id, cfg):
 		"cold_comfort":
 			return has_relic("checkmate_insurance")  # a draw already loses the run otherwise
 		"reversed_siege":
-			return E.KING in types and E.ROOK in types  # nothing else castles
+			return E.KING in types and E.ROOK in types and not cfg.get("disable_white_castling", false)  # nothing else castles
 		"clipped_wings":
 			return types.any(func(t): return Globals.simplify_target(t) != t)
 		"mirror_match":
 			return back[3] != null and back[4] != null
 		"chess960":
-			return floor >= 4 and floor < FLOOR_COUNT  # a full back rank would swamp the early armies
+			return one_king  # it deals a standard back rank with one king
+		"twin_crown":
+			# A second king would help the Hydra and the Mountain King, not you.
+			return one_king and E.QUEEN in enemy_back \
+				and not cfg.get("head_of_snake_black", false) and not cfg.get("koth", false)
 	return true
 
 
@@ -384,7 +472,7 @@ func _apply_twin_crown_effect(cfg):
 	var mirror_file = queen_file - (king_file - queen_file)
 	if mirror_file < 0 or mirror_file >= black[back_rank].size():
 		return
-	black[back_rank][mirror_file] = E.KING
+	black[back_rank][mirror_file] = E.PSEUDOKING  # the engine only moves one literal KING per side
 	cfg["royal_count"] = max(cfg.get("royal_count", 1), 2)
 
 
@@ -464,27 +552,6 @@ func _default_army():
 		1: [E.SHORTROOK, E.MULE, E.SHORTBISHOP, E.PRINCESS, E.PRINCE, E.SHORTBISHOP, E.MULE, E.SHORTROOK],
 		2: [E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN],
 	}
-
-
-# Escalating enemy per floor; floor 10 is the Wizard (placeholder -- will
-# eventually rotate through rulesets at random).
-func _floor_config(f):
-	var E = Globals.Piece_Type_ENUMs
-	var cfg := {"name": "Floor %d" % f}
-	if f >= FLOOR_COUNT:
-		cfg["name"] = "The Wizard"
-		cfg["enemy"] = {8: [E.ROOK, E.KNIGHT, E.ARCHBISHOP, E.QUEEN, E.KING, E.ARCHBISHOP, E.KNIGHT, E.ROOK], 7: E.PAWN}
-	elif f >= 7:
-		cfg["enemy"] = {8: [E.ROOK, E.KNIGHT, E.BISHOP, E.QUEEN, E.KING, E.BISHOP, E.KNIGHT, E.ROOK], 7: E.PAWN}
-	elif f >= 4:
-		cfg["enemy"] = {8: [E.ROOK, E.KNIGHT, null, E.QUEEN, E.KING, null, E.KNIGHT, E.ROOK], 7: E.PAWN}
-	else:
-		# Early floors: a weak "dwarf" army — king, queen, two bishops, four pawns.
-		cfg["enemy"] = {
-			8: [null, E.BISHOP, null, E.QUEEN, E.KING, E.BISHOP, null, null],
-			7: [null, E.PAWN, null, E.PAWN, E.PAWN, E.PAWN, null, null],
-		}
-	return cfg
 
 
 # --- AI difficulty (Elo) ---

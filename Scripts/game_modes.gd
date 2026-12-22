@@ -120,14 +120,12 @@ static func _build_modes():
 		# position.cpp (count <= extinctionPieceCount + 1), it just has to be >=
 		# the LARGER side's count for both sides' royals to be individually
 		# protected -- it does not force both sides to have the same count.
-		# Every count uses literal KING copies (regular kings, not the
-		# diminished PRINCE) -- only the one actually on the e-file keeps
-		# castling rights (position.cpp locks castlingKingSquare to the
-		# e-file regardless of how many other KING-type pieces exist); the
-		# extras are still fully protected by the pseudo-royal machinery.
+		# Extra kings are PSEUDOKINGs, see _royal_back_rank(). Only the e-file
+		# king castles.
 		"lopsided_kings": {
 			"name": "Rat King",
 			"generated": true,
+			"stone_kings": true,  # mating one king petrifies it; only the last one loses
 			"royal_count": 1,
 			"layout": _kings_layout(1, 1),
 		},
@@ -368,19 +366,19 @@ static func _build_modes():
 
 
 # Back rank for a side with `count` (1-3) royal pieces. Plain pieces
-# throughout (no short-rook/mule/princess roguelike-run roster). All counts
-# use literal KING copies -- regular kings, not the diminished PRINCE. 1 = the
-# e-file king only. 2 = a 2nd KING replaces the queenside knight. 3 = a 3rd
-# KING also replaces the kingside knight.
+# throughout (no short-rook/mule/princess roguelike-run roster). Only the e-file
+# king is a literal KING: the engine generates moves for just one KING per side,
+# so the extras are PSEUDOKINGs (same moves, same sprite) or they'd be frozen.
+# 1 = the e-file king only, 2 = also the queenside knight, 3 = both knights.
 static func _royal_back_rank(count):
 	var E = Globals.Piece_Type_ENUMs
 	match clampi(count, 1, 3):
 		1:
 			return [E.ROOK, E.KNIGHT, E.BISHOP, E.QUEEN, E.KING, E.BISHOP, E.KNIGHT, E.ROOK]
 		2:
-			return [E.ROOK, E.KING, E.BISHOP, E.QUEEN, E.KING, E.BISHOP, E.KNIGHT, E.ROOK]
+			return [E.ROOK, E.PSEUDOKING, E.BISHOP, E.QUEEN, E.KING, E.BISHOP, E.KNIGHT, E.ROOK]
 		_:
-			return [E.ROOK, E.KING, E.BISHOP, E.QUEEN, E.KING, E.BISHOP, E.KING, E.ROOK]
+			return [E.ROOK, E.PSEUDOKING, E.BISHOP, E.QUEEN, E.KING, E.BISHOP, E.PSEUDOKING, E.ROOK]
 
 # Lopsided Kings layout: white_count / black_count royal pieces (1-3 each,
 # independent) via _royal_back_rank above.
@@ -481,6 +479,7 @@ static func apply_config(board, m):
 	board.unroyal = m.get("unroyal", false)
 	board.head_of_snake_white = m.get("head_of_snake_white", false)
 	board.head_of_snake_black = m.get("head_of_snake_black", false)
+	board.stone_kings = m.get("stone_kings", false)
 	board.koth = m.get("koth", false)
 	board.king_race = m.get("king_race", false)
 	board.chess960 = m.get("chess960", false)

@@ -541,13 +541,32 @@ const EFFECTS = {
 	"mercy":         {"kind": "none", "name": "Mercy", "desc": "Nothing happens. A normal battle."},
 }
 
+# --- Run enemies ---
+# One themed enemy per floor, each with its own rules. "mode" is the GameModes
+# entry whose rules and army it brings; RunState.enemy_battle() swaps your run
+# army in and adapts the rules to it. Floor 1 is always the Hamlet King, the
+# last floor is always Chezzard, and the rest are drawn from the others.
+const ENEMIES = {
+	"hamlet_king":   {"mode": "hamlet_king",    "name": "Hamlet King", "desc": "A minor lord with an army as small as yours."},
+	"duelist":       {"mode": "three_check",    "name": "The Duelist", "desc": "Three checks win. That goes for both of you."},
+	"mountain_king": {"mode": "koth",           "name": "Mountain King", "desc": "Whoever walks their king onto one of the four center squares wins."},
+	"goblin_horde":  {"mode": "horde",          "name": "Goblin Horde", "desc": "24 pawns and no king. Capture every last one."},
+	"rat_king":      {"mode": "lopsided_kings", "name": "Rat King", "desc": "Three kings. A checkmated king turns to stone, so you have to mate them all."},
+	"medusa":        {"mode": "petrified",      "name": "Medusa", "desc": "Any piece that captures turns to stone. Only kings and pawns are immune."},
+	"hydra":         {"mode": "head_of_snake",  "name": "Hydra", "desc": "Checkmate its king and the next piece takes the crown."},
+	"bomber":        {"mode": "bomber",         "name": "The Bomber", "desc": "Every capture explodes, taking everything next to it except pawns."},
+	"necromancer":   {"mode": "necromancer",    "name": "The Necromancer", "desc": "Whatever he captures, he can drop back on the board as his own."},
+	"chezzard":      {"mode": "standard",       "name": "Chezzard", "desc": "The wizard cheats: a draw counts as his win."},
+}
+
+
 # What Hexed can put on a piece: downgrades that hurt without removing it.
 const HEXES = ["racist", "time1", "slippery", "slow_starter", "metronome", "chained", "pacifist", "rusted"]
 
 
 # --- AI difficulty (Elo) tiers ---
 # A run picks one tier (RunState.difficulty_tier); RunState.floor_elo()
-# linearly ramps "start" -> "end" across the 10 floors, then layers a FRESH
+# linearly ramps "start" -> "end" across the run's floors, then layers a FRESH
 # +/-100 random roll on top EVERY floor (not one offset fixed for the whole
 # run). Fairy-Stockfish's own UCI_Elo option floors at 500 and ceils at 2850
 # (confirmed in native/Fairy-Stockfish/src/ucioption.cpp: Option(1350, 500,
