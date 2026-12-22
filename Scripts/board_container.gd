@@ -24,7 +24,6 @@ var regex = RegEx.new()
 var regex_moves_pattern = r"^[a-zA-Z]\d{1,2}[a-zA-Z]\d{1,2}[qrbn]?: 1$"
 
 var legal_moves = []
-var side_in_check = false  # from the engine's eval; tells checkmate from stalemate
 
 var thread_timer
 
@@ -354,7 +353,7 @@ func _variants_path() -> String:
 
 # Lines from "eval"'s verbose per-term breakdown table -- zero diagnostic
 # value for move/position debugging, pure noise. "Final evaluation" is kept
-# (that's what side_in_check reads).
+# (handy when reading a trace).
 const _NOISY_LINE_MARKERS = ["info string", "Contributing terms", "+---", "|", "Classical evaluation"]
 func _is_noisy_line(line: String) -> bool:
 	if line.strip_edges() == "":
@@ -371,16 +370,6 @@ func _on_engine_line(line: String) -> void:
 	if line.begins_with("C:\\Users"):
 		print("CRASHED")
 		return
-
-	# 3-check: the engine's eval prints "(in check)" for the side to move, so
-	# whoever just moved delivered a check.
-	if board.three_check and "(in check)" in line:
-		board.register_check(not board.white_to_move)
-
-	# Track whether the side to move is in check (from the eval), so a perft of 0
-	# can be told apart as checkmate vs. stalemate.
-	if line.begins_with("Final evaluation"):
-		side_in_check = "in check" in line
 
 	if line.begins_with("bestmove"):
 		if computer_opponent and board.is_computer_turn():
@@ -407,14 +396,7 @@ func _on_engine_line(line: String) -> void:
 	# End of the perft listing -> publish the collected legal moves.
 	if line.begins_with("Nodes searched"):
 		if not promotion:
-			board.call_deferred("add_legal_moves_to_pieces", legal_moves.duplicate())
-			# While in check, iron/wall moves are restricted to interpositions that
-			# actually block the check (so they can't be used to ignore checkmate).
-			board.call_deferred("add_wall_piece_moves", side_in_check)
-			board.call_deferred("apply_modifier_filters")
-			if line == "Nodes searched: 0":
-				# No engine moves; re-check after wall moves are added, then end.
-				board.call_deferred("check_game_over", side_in_check)
+			board.call_deferred("on_perft_done", legal_moves.duplicate(), line == "Nodes searched: 0")
 		legal_moves.clear()
 		return
 

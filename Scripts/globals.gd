@@ -231,6 +231,9 @@ const PIECE_VALUES = {
 	Piece_Type_ENUMs.DABBABARIDER: 4, Piece_Type_ENUMs.BUFFALO: 6,
 }
 
+func is_royal(piece_type):
+	return PIECE_REGISTRY.get(piece_type, {}).get("royal", false)
+
 func piece_value(piece_type):
 	return PIECE_VALUES.get(piece_type, 1)
 
@@ -333,6 +336,31 @@ const MODIFIERS = {
 	# Automatic, once per battle: the first enemy turn it starts under attack,
 	# it becomes an uncapturable wall square for that one turn.
 	"sanctuary": {"desc": "once per battle, the first time it's attacked it can't be captured that turn", "sanctuary": true},
+	# Gold upgrades. Capture ones pay in board._award_capture(), "won battle"
+	# ones in board._award_win_once().
+	"headhunter": {"desc": "double gold for capturing anything worth 5 or more", "min_value": 5},
+	"giant_slayer": {"desc": "+4 gold for capturing something worth more than itself", "gold": 4},
+	"herald": {"desc": "+3 gold each time it gives check", "gold": 3},
+	"nest_egg": {"desc": "+8 gold if it's still alive when you win", "gold": 8},
+	"pathfinder": {"desc": "+15 gold if it's on the enemy half when you win", "gold": 15},
+	"heirloom": {"desc": "pays you 15 gold whenever it's captured", "gold": 15},
+	# Its starting square is an extra move from anywhere, once per battle (only
+	# if that's empty and leaves your king safe). See board._is_recall_move().
+	"recall": {"desc": "once per battle, jump back to its starting square from anywhere", "recall": true},
+	"lone_wolf": {"desc": "double gold for captures made with no friendly piece next to it", "lone_wolf": true},
+	"gambler": {"desc": "each capture pays either nothing or triple", "mult": 3},
+	# Always on two pieces at once; the pairing lives in RunState.twins.
+	"twin": {"desc": "earns double capture gold while its twin is alive", "twin": true},
+	# One stored bonus move (piece.avenge_ready), run through the same
+	# double_pending_piece machinery as "double"/"vampiric".
+	"avenger": {"desc": "after a friendly piece is captured, its next move is followed by a bonus move", "avenger": true},
+	# Battle-only: the run army keeps the original piece and the tag, so it
+	# re-arms every battle. Never on a royal -- it would stop being one.
+	"mimic": {"desc": "becomes the first piece it captures, for the rest of the battle", "mimic": true},
+	# The permanent version: changes RunState.army too, and spends the tag.
+	"true_mimic": {"desc": "permanently becomes the first piece it captures", "mimic": true},
+	# Counted in RunState.apprentice_captures, paid out in RunState.advance().
+	"apprentice": {"desc": "after 3 captures this run it grows to full size for free (after the battle)", "captures": 3},
 	# --- Downgrades (not shop-offered) ---
 	"cursed_gold": {"desc": "earns no gold for captures", "cursed_gold": true},
 	# Rolled once at battle setup (board_container._apply_traitors): defects to
@@ -348,7 +376,7 @@ const MODIFIERS = {
 
 # Modifiers that can never go on a royal piece -- each one would make a royal
 # respawn, vanish, change sides, or turn into an engine-invisible wall square.
-const NON_ROYAL_MODIFIERS = ["zombie", "phoenix", "bodyguard", "swap", "sanctuary", "traitor", "wimp"]
+const NON_ROYAL_MODIFIERS = ["zombie", "phoenix", "bodyguard", "swap", "sanctuary", "traitor", "wimp", "recall", "mimic", "true_mimic"]
 
 # --- Zombie demotion ladder ---
 # What a captured "zombie" piece respawns as (see board.gd's

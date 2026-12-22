@@ -324,13 +324,56 @@ func _is_attacked(piece):
 			return true
 	return false
 
-# in_check: the side to move is in check (from the engine eval). A wall/iron piece
-# can't capture and can't move the king, so the ONLY way it can resolve a check is
-# by interposing on the checking line (_check_block_squares). We keep only wall
-# moves that land on one — so an iron piece can still block a sliding check, but
-# can't ignore a knight/double check (no block squares) or shuffle to escape.
-func add_wall_piece_moves(in_check = false):
-	var block_squares = _check_block_squares() if in_check else {}
+# Is the side to move in check? Computed from the board, NOT from the engine's
+# eval: that only prints "(in check)" for a side with one literal KING, never
+# for pseudo-royals (Prince, Royal Knight, Pseudoking, two Kings, ...), so
+# mating any of those used to be scored as a draw.
+func is_in_check():
+	return _royal_attacked(white_to_move)
+
+func _royal_attacked(white):
+	var royals = _royals(white)
+	if blast_on_capture:
+		# Atomic: a royal touching the enemy royal can't be checked (capturing
+		# it would blow up both).
+		for r in royals:
+			for e in _royals(not white):
+				if _chebyshev(r.chess_position, e.chess_position) == 1:
+					return false
+	for r in royals:
+		if not _is_wall_piece(r) and _is_attacked(r):  # an iron/stone royal can't be captured
+			return true
+	return false
+
+# One finished "go perft 1": refresh every piece's legal moves for the new
+# position, then settle check / game over.
+func on_perft_done(engine_moves, no_engine_moves):
+	var in_check = is_in_check()
+	if three_check and in_check:
+		register_check(not white_to_move)  # whoever just moved gave the check
+	if in_check:
+		_pay_herald()
+	add_legal_moves_to_pieces(engine_moves)
+	add_wall_piece_moves()
+	apply_modifier_filters()
+	if no_engine_moves:
+		check_game_over(in_check)
+
+# Herald: the player's piece that just moved is itself giving check.
+func _pay_herald():
+	if white_to_move == player_white or moves.is_empty():
+		return
+	var record = moves.back()
+	var piece = record["piece"]
+	if piece.dead or piece.white != player_white or not piece.has_modifier("herald") or record.get("herald_paid", false):
+		return
+	for r in _royals(white_to_move):
+		if _attacks(piece, r.chess_position):
+			record["herald_paid"] = true  # a redo re-runs this position
+			RunState.add_gold(Globals.MODIFIERS["herald"]["gold"], "herald")
+			return
+
+func add_wall_piece_moves():
 	var group = "white_pieces" if white_to_move else "black_pieces"
 	for piece in get_tree().get_nodes_in_group(group):
 		if piece.dead or not _is_wall_piece(piece):
@@ -346,14 +389,9 @@ func add_wall_piece_moves(in_check = false):
 				pass  # fully immobile -- no moves at all, not even to block a check
 			_:
 				_add_base_type_moves(piece)
-		if in_check:
-			var keep = []
-			for m in piece.legal_moves:
-				if block_squares.has(m):
-					keep.append(m)  # only interpositions resolve the check
-			piece.legal_moves = keep
-		# A wall piece standing in a pin must not step out of it -- the engine
-		# never sees wall moves, so nothing else stops it exposing the king.
+		# The engine never sees wall moves, so nothing else stops one exposing the
+		# king (stepping out of a pin) or ignoring a check. Keep only moves that
+		# leave the royals safe -- in check, that means blocking the line.
 		piece.legal_moves = piece.legal_moves.filter(func(m): return _wall_move_safe(piece, m))
 
 # Would moving wall piece `piece` to the empty square `to` leave its own royal
@@ -366,33 +404,11 @@ func _wall_move_safe(piece, to):
 	from_sq.has_piece = false
 	to_sq.has_piece = true
 	piece.chess_position = to
-	var safe = true
-	for r in _royals(piece.white):
-		if r != piece and _is_attacked(r):
-			safe = false
-			break
+	var safe = not _royal_attacked(piece.white)
 	piece.chess_position = from_pos
 	to_sq.has_piece = false
 	from_sq.has_piece = true
 	return safe
-
-# Squares where the side to move can interpose against a check. Computed
-# geometrically (NOT from the engine's legal moves) because the engine sees iron as
-# a wall and wouldn't report an iron-only block — the very case we want to allow.
-# Single sliding check -> the empty squares between king and checker; knight check,
-# adjacent check, or double check -> empty (nothing can block).
-func _check_block_squares():
-	var king = _find_royal(white_to_move)
-	if king == null:
-		return {}
-	var enemy_group = "black_pieces" if white_to_move else "white_pieces"
-	var checkers = []
-	for p in get_tree().get_nodes_in_group(enemy_group):
-		if not p.dead and _attacks(p, king.chess_position):
-			checkers.append(p)
-	if checkers.size() != 1:
-		return {}  # double check (or unclassified) -> can't block
-	return _between_squares(king.chess_position, checkers[0].chess_position)
 
 # Does `piece` attack `target` (movement + blocking, ignoring check legality)? Used
 # to find the checker. Enemy walls are "*" to the engine and never give check.
@@ -421,9 +437,24 @@ func _attacks_geom(piece, target):
 	for o in _leap_offsets(piece.piece_type):
 		if df == o[0] and dr == o[1]:
 			return true
+	if piece.piece_type == Globals.Piece_Type_ENUMs.KNIGHTRIDER and _rider_reaches(pf, pr, df, dr):
+		return true
 	if Globals.is_pawn_type(piece.piece_type):
 		if dr == (1 if piece.white else -1) and adf == 1:
 			return true
+	return false
+
+# Knightrider: repeated knight leaps in one direction, every landing square
+# before the target empty.
+func _rider_reaches(pf, pr, df, dr):
+	for o in _OFF_KNIGHT:
+		var n = maxi(abs(df), abs(dr)) / 2
+		if n < 1 or df != o[0] * n or dr != o[1] * n:
+			continue
+		for k in range(1, n):
+			if get_square(str(possible_letters[pf + o[0] * k]) + str(pr + o[1] * k)).has_piece:
+				return false
+		return true
 	return false
 
 # [orthogonal range, diagonal range] for sliders/steppers (0 = doesn't slide that
@@ -433,7 +464,7 @@ func _slide_ranges(t):
 	match t:
 		E.ROOK, E.CHANCELLOR: return [99, 0]
 		E.BISHOP, E.ARCHBISHOP: return [0, 99]
-		E.QUEEN, E.EMPRESS, E.AMAZON: return [99, 99]
+		E.QUEEN, E.EMPRESS, E.AMAZON, E.ROYALQUEEN: return [99, 99]
 		E.ROYALROOK: return [99, 1]
 		E.ROYALBISHOP: return [1, 99]
 		E.SHORTROOK: return [4, 0]
@@ -475,28 +506,6 @@ func _ray_clear(from_sq, to_sq):
 		nf += sf
 		nr += sr
 	return true
-
-# Empty squares strictly between two squares on a rook/bishop line (else {} — a
-# knight/adjacent checker can't be interposed).
-func _between_squares(a, b):
-	var af = possible_letters.find(a[0])
-	var ar = int(a.substr(1, a.length() - 1))
-	var bf = possible_letters.find(b[0])
-	var br = int(b.substr(1, b.length() - 1))
-	var df = bf - af
-	var dr = br - ar
-	if not (df == 0 or dr == 0 or abs(df) == abs(dr)):
-		return {}
-	var sf = sign(df)
-	var sr = sign(dr)
-	var result = {}
-	var nf = af + sf
-	var nr = ar + sr
-	while nf != bf or nr != br:
-		result[str(possible_letters[nf]) + str(nr)] = true
-		nf += sf
-		nr += sr
-	return result
 
 # Sliding move generation to empty squares only (stops before any piece, since
 # wall pieces can't capture). orthogonal = rook lines, diagonal = bishop lines.
@@ -697,6 +706,8 @@ func apply_modifier_filters():
 				_filter_berserker(piece)
 			if piece.has_modifier("swap") and not piece.swap_used and piece.white == white_to_move:
 				_add_swap_targets(piece)
+			if piece.has_modifier("recall") and piece.white == white_to_move:
+				_add_recall_target(piece)
 	# Double: during the second half, only the double piece may move.
 	if double_pending_piece != null:
 		for piece in get_tree().get_nodes_in_group("pieces"):
@@ -711,12 +722,26 @@ func apply_modifier_filters():
 			# grabbed again.
 			double_pending_piece.get_node("CollisionShape2D").disabled = false
 
+# Recall: the starting square as one extra move. Skipped when the piece could
+# get there by its normal movement, so move() can tell the two apart.
+func _add_recall_target(piece):
+	if _is_wall_piece(piece) or not _is_recall_move(piece, piece.origin):
+		return
+	if get_square(piece.origin).has_piece or piece.origin in piece.legal_moves:
+		return
+	if _wall_move_safe(piece, piece.origin):  # it's empty -- just don't expose the king
+		piece.legal_moves.append(piece.origin)
+
+func _is_recall_move(piece, to):
+	return piece.has_modifier("recall") and not piece.recall_used and piece.origin != "" \
+		and to == piece.origin and to != piece.chess_position and not _attacks_geom(piece, to)
+
 # Swap: every friendly square it could trade places with becomes a "move" (the
 # drop lands on a friendly piece; move() routes that to _do_swap()). Both
 # squares stay occupied, so no line to the king opens or closes -- which is
 # also why it's never offered in check (a swap can't resolve one).
 func _add_swap_targets(piece):
-	if double_pending_piece != null or _bonus_turn_pending or top_level.side_in_check:
+	if double_pending_piece != null or _bonus_turn_pending or is_in_check():
 		return
 	if Globals.PIECE_REGISTRY.get(piece.piece_type, {}).get("royal", false) or _is_wall_piece(piece):
 		return
@@ -951,6 +976,10 @@ func _award_capture(capturer, captured):
 	var amount = int(round(Globals.piece_value(captured.piece_type) * eff.get("money_mult", 1.0)))
 	if _inspired(capturer, captured.chess_position):
 		amount *= 2  # Inspire: a friendly inspire piece next to the capture
+	if capturer.has_modifier("lone_wolf") and _is_alone(capturer, captured.chess_position):
+		amount *= 2
+	if capturer.has_modifier("twin") and _twin_alive(capturer):
+		amount *= 2
 	if capturer.has_modifier("veteran") and capturer.origin != "":
 		amount += RunState.veteran_kills.get(capturer.origin, 0)  # +1 per earlier capture this run
 		RunState.add_veteran_kill(capturer.origin)
@@ -960,6 +989,20 @@ func _award_capture(capturer, captured):
 	if RunState.has_relic("gravedigger"):
 		_gravedigger_count += 1
 		amount += _gravedigger_count  # Gravedigger relic: +1, +2, +3, ... this battle
+	if capturer.has_modifier("headhunter") and Globals.piece_value(captured.piece_type) >= Globals.MODIFIERS["headhunter"]["min_value"]:
+		amount *= 2
+	if capturer.has_modifier("giant_slayer") and Globals.piece_value(captured.piece_type) > Globals.piece_value(capturer.piece_type):
+		amount += Globals.MODIFIERS["giant_slayer"]["gold"]
+	if capturer.has_modifier("apprentice"):
+		RunState.add_apprentice_capture(capturer.origin)
+		capturer.queue_redraw()  # its badge shows the count
+	if capturer.has_modifier("gambler"):
+		if randf() < 0.5:
+			amount = 0
+			flash_message("Gambler: bust!")
+		else:
+			amount *= Globals.MODIFIERS["gambler"]["mult"]
+			flash_message("Gambler: triple!")
 	if capturer.has_modifier("cursed_gold"):
 		amount = 0  # Cursed Gold: nothing at all, bonuses included
 	if amount > 0:
@@ -969,6 +1012,77 @@ func _award_capture(capturer, captured):
 		break_chance = 0.0  # Glassblower's Gloves relic: glass never shatters
 	if break_chance > 0.0 and randf() < break_chance:
 		_glass_breaking = capturer
+
+# Lone Wolf: no other live friendly piece next to the square it captured on.
+func _is_alone(piece, sq):
+	for p in get_tree().get_nodes_in_group("white_pieces" if piece.white else "black_pieces"):
+		if not p.dead and p != piece and _chebyshev(p.chess_position, sq) == 1:
+			return false
+	return true
+
+func _twin_alive(piece):
+	var twin = RunState.twins.get(piece.origin, "")
+	if twin == "":
+		return false
+	for p in get_tree().get_nodes_in_group("white_pieces" if piece.white else "black_pieces"):
+		if not p.dead and p != piece and p.origin == twin and p.has_modifier("twin"):
+			return true
+	return false
+
+# Avenger: these pieces were just captured by the other side -- every surviving
+# avenger of theirs that isn't already charged gets charged. Returns those, for undo.
+func _charge_avengers(dead_pieces, capturer):
+	var charged = []
+	for d in dead_pieces:
+		if d.white == capturer.white:
+			continue
+		for p in get_tree().get_nodes_in_group("white_pieces" if d.white else "black_pieces"):
+			if not p.dead and p != d and p.has_modifier("avenger") and not p.avenge_ready:
+				_set_avenge_ready([p], true)
+				charged.append(p)
+	return charged
+
+func _set_avenge_ready(pieces, ready):
+	for p in pieces:
+		p.avenge_ready = ready
+		p.queue_redraw()
+
+func _set_piece_type(piece, type):
+	piece.piece_type = type
+	get_square(piece.chess_position).piece_type = type
+	piece.get_node("Sprite2D").play(("white_" if piece.white else "black_") + Globals.give_piece_name_from_piece_type(type))
+	piece.queue_redraw()
+
+# Mimic / True Mimic: become `type` on the board (True Mimic: in the run army too).
+func _do_mimic(piece, type, record):
+	record["mimic"] = {"from": piece.piece_type, "to": type, "tags": piece.piece_modifiers.duplicate(), "cell": null}
+	if piece.has_modifier("true_mimic"):
+		record["mimic"]["cell"] = RunState.mimic(piece.origin, type)
+	piece.piece_modifiers.erase("mimic")
+	piece.piece_modifiers.erase("true_mimic")
+	# A pawn capturing on the last rank still promotes instead (True Mimic's
+	# army slot has already changed).
+	if not (Globals.is_pawn_type(piece.piece_type) and _is_promotion_rank(piece.chess_position, piece.white)):
+		_set_piece_type(piece, type)
+	flash_message("Mimic! It is now a %s" % Globals.give_piece_name_from_piece_type(type).capitalize())
+
+# Heirloom: one of YOUR pieces was just captured by the enemy.
+func _pay_heirloom(capturer, captured):
+	if captured.white == player_white and capturer.white != player_white and captured.has_modifier("heirloom"):
+		RunState.add_gold(Globals.MODIFIERS["heirloom"]["gold"], "heirloom")
+
+# Nest Egg / Pathfinder: what your surviving pieces pay for a won battle.
+func _survivor_gold():
+	var total = 0
+	for p in get_tree().get_nodes_in_group("white_pieces" if player_white else "black_pieces"):
+		if p.dead:
+			continue
+		if p.has_modifier("nest_egg"):
+			total += Globals.MODIFIERS["nest_egg"]["gold"]
+		var rank = int(p.chess_position.substr(1))
+		if p.has_modifier("pathfinder") and (rank > length / 2.0 if player_white else rank <= length / 2.0):
+			total += Globals.MODIFIERS["pathfinder"]["gold"]
+	return total
 
 # Inspire: some OTHER live friendly piece with "inspire" stands next to the
 # capturer's start square or the square it captured on.
@@ -1011,7 +1125,7 @@ func _award_win_once(winner_white):
 			amount *= 3  # Executioner relic: the mating move was a pawn's
 		if RunState.has_relic("crown_jewels"):
 			amount += 25 * _royals(player_white).size()  # Crown Jewels relic
-		RunState.add_gold(amount, "win")
+		RunState.add_gold(amount + _survivor_gold(), "win")
 
 # Unroyal: a side with no pieces left has lost (you win by capturing everything).
 func _check_unroyal_win():
@@ -1390,7 +1504,7 @@ func conduct_en_passant_check(piece_to_move, previous_chess_position, chess_posi
 func is_computer_turn():
 	return (white_to_move == !player_white)
 
-# Called by board_container when the engine reports the side to move is in check.
+# Called by on_perft_done() when the side to move is in check.
 # by_white = the side that just moved (i.e. who delivered the check).
 func register_check(by_white):
 	if not three_check:
@@ -1455,11 +1569,13 @@ func move(previous_chess_position, chess_position):
 			Globals.dprint("[chess960] move() detected castle gesture: king %s landed on own rook at %s, remapping destination to %s" % [previous_chess_position, chess_position, ("g" if kingside else "c") + rank])
 			chess_position = ("g" if kingside else "c") + rank
 
+	var recalled = _is_recall_move(piece_to_move, chess_position)
 	var previous_chess_square = get_square(previous_chess_position)
 	var rook_king_movement = []
 	var second_square = get_square(chess_position)
 	var en_passant_undo_check = check_en_passant()
 	var captured_before = captured_pieces.size()
+	var mimic_type = null
 
 	if _castle_rook_hint_square != "":
 		# The player (or a redo cascade) may have snapped the king's sprite to the
@@ -1472,6 +1588,9 @@ func move(previous_chess_position, chess_position):
 		if captured != null:
 			var reborn = captured.has_modifier("phoenix")
 			_award_capture(piece_to_move, captured)
+			_pay_heirloom(piece_to_move, captured)
+			if (piece_to_move.has_modifier("mimic") or piece_to_move.has_modifier("true_mimic")) and not Globals.is_royal(captured.piece_type):
+				mimic_type = captured.piece_type
 			if not reborn:
 				_on_blood_death(captured)  # a phoenix isn't dead yet -- see _phoenix_respawn()
 			captured.delete_self()
@@ -1519,6 +1638,13 @@ func move(previous_chess_position, chess_position):
 	conduct_castling_checks(piece_to_move, previous_chess_position, chess_position)
 	
 	conduct_en_passant_check(piece_to_move, previous_chess_position, chess_position)
+	if recalled:
+		piece_to_move.recall_used = true
+		en_passant_square = ""  # a pawn jumping home isn't a double step
+		en_passant_pawn_location = ""
+
+	# Before martyr/glass/atomic below add their own deaths.
+	var avengers_charged = _charge_avengers(captured_pieces.slice(captured_before), piece_to_move)
 
 	# Necromancer: whatever Black just captured (normal or en passant) goes to
 	# Black's hand. Read off captured_pieces before martyr/glass/atomic below
@@ -1562,14 +1688,18 @@ func move(previous_chess_position, chess_position):
 	var is_player_piece = not computer_opponent or piece_to_move.white
 	var double_first = is_player_piece and piece_to_move.has_modifier("double") and double_pending_piece == null
 	var vampiric_bonus = is_player_piece and piece_to_move.has_modifier("vampiric") and captured_piece and double_pending_piece == null
+	var avenge_bonus = is_player_piece and piece_to_move.has_modifier("avenger") and piece_to_move.avenge_ready \
+		and double_pending_piece == null and not _bonus_turn_pending and not double_first and not vampiric_bonus
+	if avenge_bonus:
+		_set_avenge_ready([piece_to_move], false)
 	var double_second = double_pending_piece == piece_to_move
 	# Opening Book: the battle's very first move keeps the turn for one more
 	# move by ANY piece (unlike double, which pins the second move to the same
 	# piece). Tagged first/second below like a double, so undo/redo step over
 	# the pair the same way.
-	var bonus_first = is_player_piece and opening_book_moves > 0 and moves.size() == 0 and not double_first and not vampiric_bonus
+	var bonus_first = is_player_piece and opening_book_moves > 0 and moves.size() == 0 and not double_first and not vampiric_bonus and not avenge_bonus
 	var bonus_second = _bonus_turn_pending and not double_first and not vampiric_bonus
-	if double_first or vampiric_bonus:
+	if double_first or vampiric_bonus or avenge_bonus:
 		double_pending_piece = piece_to_move
 	elif bonus_first:
 		opening_book_moves -= 1
@@ -1603,6 +1733,9 @@ func move(previous_chess_position, chess_position):
 		"cooldown_before": piece_to_move.cooldown_until,
 		"cooldown_after": piece_to_move.cooldown_until,  # set below if this piece is timed
 		"hand_added": hand_added,
+		"recalled": recalled,
+		"avengers_charged": avengers_charged,
+		"avenge_spent": avenge_bonus,
 		"opening_bonus": bonus_first,
 	}
 	moves.append(record)
@@ -1645,6 +1778,9 @@ func move(previous_chess_position, chess_position):
 		get_square(chess_position).has_piece = false
 		piece_to_move.delete_self()
 		broke = true
+
+	if not broke and mimic_type != null:
+		_do_mimic(piece_to_move, mimic_type, record)
 
 	# Petrified: a piece that just captured (queen/rook/bishop/knight) turns
 	# into an immobile, uncapturable wall on the square it landed on -- the
@@ -1844,7 +1980,7 @@ func _rust_fails(piece):
 		return false
 	if double_pending_piece != null or _bonus_turn_pending:
 		return false
-	if top_level.side_in_check:
+	if is_in_check():
 		return false  # passing while in check would leave the king capturable
 	return randf() < Globals.MODIFIERS["rusted"]["fail_chance"]
 
@@ -2245,6 +2381,14 @@ func redo_individual_move():
 	current_square.white = redo_piece.white
 	
 	redo_piece.chess_position = current_square.chess_position
+	_set_avenge_ready(record.get("avengers_charged", []), true)
+	if record.get("avenge_spent", false):
+		_set_avenge_ready([redo_piece], false)
+	if record.has("mimic"):
+		_do_mimic(redo_piece, record["mimic"]["to"], record)
+	if record.get("recalled", false):
+		redo_piece.recall_used = true
+		en_passant_square = ""
 	redo_piece.cooldown_until = record.get("cooldown_after", redo_piece.cooldown_until)
 
 
@@ -2351,7 +2495,10 @@ func undo_individual_move():
 	# white). Now that hotseat undo can land on either colour, this has to be
 	# right for unfreezing the correct side's pieces afterward.
 	white_to_move = undo_piece.white
-	if record.get("glass_broke", false):  # un-shatter a glass piece on undo
+	if record.get("recalled", false):
+		undo_piece.recall_used = false
+		undo_piece.queue_redraw()
+	if record.get("glass_broke", false) or record.get("martyr_killed", false):  # the capturer died too -- bring it back
 		undo_piece.dead = false
 		captured_pieces.erase(undo_piece)
 	var previous_square = record["from_square"]
@@ -2373,6 +2520,18 @@ func undo_individual_move():
 		undo_piece.piece_type = original_type
 		var prefix = "white_" if undo_piece.white else "black_"
 		undo_piece.get_node("Sprite2D").play(prefix + Globals.give_piece_name_from_piece_type(original_type))
+
+	# Undo a mimic: old shape and tag back, here and (True Mimic) in the run army.
+	if record.has("mimic"):
+		undo_piece.piece_type = record["mimic"]["from"]
+		undo_piece.piece_modifiers = record["mimic"]["tags"].duplicate()
+		undo_piece.get_node("Sprite2D").play(("white_" if undo_piece.white else "black_") + Globals.give_piece_name_from_piece_type(undo_piece.piece_type))
+		undo_piece.queue_redraw()
+		if record["mimic"]["cell"] != null:
+			RunState.set_army_cell(undo_piece.origin, record["mimic"]["cell"])
+	_set_avenge_ready(record.get("avengers_charged", []), false)
+	if record.get("avenge_spent", false):
+		_set_avenge_ready([undo_piece], true)
 
 	if record["captured"]:
 		if captured_pieces.size() > 0:

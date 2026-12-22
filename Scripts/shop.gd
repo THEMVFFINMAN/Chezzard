@@ -4,9 +4,9 @@ extends Control
 # immediately pick which of your army's pieces to drop it on.
 #
 # Two completely different UIs depending on RunState.test_mode:
-#   - Real run (test_mode false): the original flow below (_roll_offers /
-#     _render_offers / _render_target_picker) -- 3 random cards + 1 relic,
-#     text buttons, costs real gold, untouched by any of this.
+#   - Real run (test_mode false): your army on the left, the shelf on the
+#     right -- 2 random cards (rerollable), 2 sealed packs (pick 1 of 3) and a
+#     relic. Buying a card lights up the pieces it can go on.
 #   - Test Shop (test_mode true): _render_queue_builder lets you pick HOW
 #     MANy of each card to test, then _start_board_test shows your actual
 #     army as real piece sprites on a real board. Click a piece, confirm
@@ -17,6 +17,7 @@ extends Control
 const MIN_SQUARE = 28.0
 const MAX_SQUARE = 72.0  # piece.tscn's actual clickable area is 64x64 (32x32 shape * 2x scale) -- square must exceed that or adjacent squares overlap and steal clicks
 const HUD_HEIGHT = 150.0  # fixed strip at the top reserved for status text, so it can never overlap the board below it
+const SHOP_ROWS = 4  # ranks of your side shown in the real shop
 const TestBoardStub = preload("res://Scripts/test_board_stub.gd")
 
 @onready var center_container: CenterContainer = $CenterContainer
@@ -26,45 +27,80 @@ const TestBoardStub = preload("res://Scripts/test_board_stub.gd")
 @onready var test_hotseat_btn: Button = $CenterContainer/Panel/Margin/VBox/TestHotseat
 @onready var piece_scene = preload("res://Scenes/piece.tscn")
 
-# Cards offered this visit. "value" is the material/modifier name, or the
-# movement key ("knight"/"bishop"/"rook") for movement cards, or unused for
-# "big". "cost" is flat and paid once, at purchase -- placement never costs
-# extra, regardless of which piece (or how valuable a piece) it lands on.
+# Every card a run can offer. "value" is the material/modifier name, the
+# movement key, or which variant of big/grow_pawn it is. "cost" is flat and
+# paid once -- placement never costs extra, whichever piece it lands on. "desc"
+# is "[Type] Name (text)"; the card face is split out of it (see _card_text()).
+# add_pawn/grow_pawn target empty squares instead of pieces -- see _slots_for().
 const CARD_OFFERS = [
-	{"kind": "material", "value": "silver",  "cost": 30,  "desc": "[Material] Silver (+50% gold)"},
-	{"kind": "material", "value": "gold",    "cost": 50,  "desc": "[Material] Gold (+100% gold)"},
-	{"kind": "material", "value": "diamond", "cost": 90,  "desc": "[Material] Diamond (+150% gold, no downside)"},
-	{"kind": "material", "value": "glass",   "cost": 45,  "desc": "[Material] Glass (4x gold, 25% break chance)"},
-	{"kind": "material", "value": "blood",   "cost": 70,  "desc": "[Material] Blood (5x gold, lost for good if it dies)"},
-	{"kind": "material", "value": "iron",    "cost": 65,  "desc": "[Material] Iron (uncapturable)"},
-	{"kind": "modifier", "value": "double",  "cost": 200, "desc": "[Modifier] Double (move twice)"},
-	{"kind": "modifier", "value": "zombie", "cost": 120, "desc": "[Modifier] Zombie (demotes a rung instead of dying, if captured)"},
-	# Rare and priced like it: conditional (needs a landed capture), but the
-	# payoff is the same bonus-move ceiling Double gets unconditionally.
-	{"kind": "modifier", "value": "vampiric", "cost": 220, "desc": "[Modifier] Vampiric (capturing grants one bonus move -- rare)"},
-	{"kind": "modifier", "value": "martyr",   "cost": 90,  "desc": "[Modifier] Martyr (if captured, the capturing piece dies too)"},
-	{"kind": "modifier", "value": "duelist",  "cost": 70,  "desc": "[Modifier] Duelist (can only move by capturing)"},
-	{"kind": "modifier", "value": "berserker","cost": 70,  "desc": "[Modifier] Berserker (must capture if it can, otherwise moves freely)"},
-	{"kind": "modifier", "value": "bodyguard","cost": 110, "desc": "[Modifier] Bodyguard (uncapturable while next to your king)"},
-	{"kind": "modifier", "value": "phoenix",  "cost": 140, "desc": "[Modifier] Phoenix (first death each battle, it comes back)"},
-	{"kind": "modifier", "value": "inspire",  "cost": 75,  "desc": "[Modifier] Inspire (neighbours earn double capture gold)"},
-	{"kind": "modifier", "value": "swap",     "cost": 60,  "desc": "[Modifier] Swap (once per battle, trade places with a friendly piece)"},
-	{"kind": "modifier", "value": "veteran",  "cost": 50,  "desc": "[Modifier] Veteran (+1 capture gold per capture it's made this run)"},
-	{"kind": "modifier", "value": "sanctuary","cost": 85,  "desc": "[Modifier] Sanctuary (once per battle, can't be captured the turn it's first attacked)"},
-	{"kind": "movement", "value": "knight",  "cost": 80,  "desc": "[Movement] Knight (add a knight's leap)"},
-	{"kind": "movement", "value": "bishop",  "cost": 80,  "desc": "[Movement] Bishop (add diagonal sliding)"},
-	{"kind": "movement", "value": "rook",    "cost": 80,  "desc": "[Movement] Rook (add orthogonal sliding)"},
-	{"kind": "movement", "value": "king",    "cost": 60,  "desc": "[Movement] King (add a one-step royal stride)"},
-	{"kind": "movement", "value": "queen",   "cost": 150, "desc": "[Movement] Queen (add full diagonal+orthogonal sliding)"},
-	{"kind": "big",      "value": "",        "cost": 50,  "desc": "[Transform] Big (remove the \"short\" restriction)"},
-	# Unlike every other card, this one's valid targets are LOST slots
-	# (RunState.lost_slots()), not occupied army_slots() -- see _slots_for().
-	{"kind": "add_pawn", "value": "",       "cost": 40, "desc": "[Piece] Refill Pawn (replace a slot you've lost a piece from)"},
-	# Grows the army PAST the starting 16 -- lands on a blank square in
-	# RunState.growth_slots() (one rank ahead of the pawn row), not a lost one.
-	{"kind": "grow_pawn", "value": "short", "cost": 50, "desc": "[Piece] Grow Short Pawn (add a brand new pawn, one rank ahead)"},
-	{"kind": "grow_pawn", "value": "full",  "cost": 90, "desc": "[Piece] Grow Pawn (add a brand new full pawn, one rank ahead)"},
+	{"kind": "material", "value": "silver", "rarity": "common", "cost": 10, "desc": "[Material] Silver (+50% capture gold)"},
+	{"kind": "material", "value": "gold", "rarity": "common", "cost": 20, "desc": "[Material] Gold (+100% capture gold)"},
+	{"kind": "material", "value": "diamond", "rarity": "uncommon", "cost": 30, "desc": "[Material] Diamond (+150% capture gold, no downside)"},
+	{"kind": "material", "value": "glass", "rarity": "uncommon", "cost": 30, "desc": "[Material] Glass (4x capture gold, 25% break chance)"},
+	{"kind": "material", "value": "blood", "rarity": "uncommon", "cost": 40, "desc": "[Material] Blood (5x capture gold, lost for good if it dies)"},
+	{"kind": "material", "value": "iron", "rarity": "rare", "cost": 80, "desc": "[Material] Iron (uncapturable, but can't capture; not for royals)"},
+	{"kind": "modifier", "value": "veteran", "rarity": "common", "cost": 40, "desc": "[Modifier] Veteran (+1 capture gold per capture it's made this run)"},
+	{"kind": "modifier", "value": "inspire", "rarity": "common", "cost": 40, "desc": "[Modifier] Inspire (neighbours earn double capture gold)"},
+	{"kind": "modifier", "value": "swap", "rarity": "common", "cost": 40, "desc": "[Modifier] Swap (once per battle, trade places with a friendly piece)"},
+	{"kind": "modifier", "value": "duelist", "rarity": "common", "cost": 40, "desc": "[Modifier] Duelist (can only move by capturing)"},
+	{"kind": "modifier", "value": "berserker", "rarity": "common", "cost": 40, "desc": "[Modifier] Berserker (must capture if it can, otherwise moves freely)"},
+	{"kind": "modifier", "value": "giant_slayer", "rarity": "common", "cost": 35, "desc": "[Modifier] Giant Slayer (+4 gold for capturing something worth more than itself)"},
+	{"kind": "modifier", "value": "nest_egg", "rarity": "common", "cost": 35, "desc": "[Modifier] Nest Egg (+8 gold if it's alive when you win)"},
+	{"kind": "modifier", "value": "pathfinder", "rarity": "common", "cost": 35, "desc": "[Modifier] Pathfinder (+15 gold if it's on the enemy half when you win)"},
+	{"kind": "modifier", "value": "heirloom", "rarity": "common", "cost": 35, "desc": "[Modifier] Heirloom (pays you 15 gold whenever it's captured)"},
+	{"kind": "modifier", "value": "apprentice", "rarity": "common", "cost": 35, "desc": "[Modifier] Apprentice (short piece grows to full size after 3 captures)"},
+	{"kind": "modifier", "value": "lone_wolf", "rarity": "common", "cost": 35, "desc": "[Modifier] Lone Wolf (double gold for captures with no friendly piece next to it)"},
+	{"kind": "modifier", "value": "gambler", "rarity": "uncommon", "cost": 45, "desc": "[Modifier] Gambler (each capture pays either nothing or triple)"},
+	{"kind": "modifier", "value": "twin", "rarity": "uncommon", "cost": 60, "desc": "[Modifier] Twin (pick two pieces: both earn double capture gold while both are alive)"},
+	{"kind": "modifier", "value": "headhunter", "rarity": "uncommon", "cost": 50, "desc": "[Modifier] Headhunter (double gold for captures worth 5 or more)"},
+	{"kind": "modifier", "value": "herald", "rarity": "uncommon", "cost": 50, "desc": "[Modifier] Herald (+3 gold each time it gives check)"},
+	{"kind": "modifier", "value": "martyr", "rarity": "uncommon", "cost": 60, "desc": "[Modifier] Martyr (if captured, the capturing piece dies too)"},
+	{"kind": "modifier", "value": "sanctuary", "rarity": "uncommon", "cost": 60, "desc": "[Modifier] Sanctuary (once per battle, can't be captured the turn it's first attacked)"},
+	{"kind": "modifier", "value": "recall", "rarity": "uncommon", "cost": 60, "desc": "[Modifier] Recall (once per battle, jump back to its starting square)"},
+	{"kind": "modifier", "value": "bodyguard", "rarity": "uncommon", "cost": 70, "desc": "[Modifier] Bodyguard (uncapturable while next to your king)"},
+	{"kind": "modifier", "value": "zombie", "rarity": "uncommon", "cost": 80, "desc": "[Modifier] Zombie (demotes a rung instead of dying, if captured)"},
+	{"kind": "modifier", "value": "phoenix", "rarity": "uncommon", "cost": 90, "desc": "[Modifier] Phoenix (first death each battle, it comes back)"},
+	{"kind": "modifier", "value": "mimic", "rarity": "uncommon", "cost": 60, "desc": "[Modifier] Mimic (each battle, becomes the first piece it captures until the battle ends)"},
+	{"kind": "modifier", "value": "true_mimic", "rarity": "rare", "cost": 200, "desc": "[Modifier] True Mimic (permanently becomes the first piece it captures)"},
+	{"kind": "modifier", "value": "avenger", "rarity": "rare", "cost": 120, "desc": "[Modifier] Avenger (after a friendly piece is captured, its next move earns a bonus move)"},
+	{"kind": "modifier", "value": "vampiric", "rarity": "rare", "cost": 130, "desc": "[Modifier] Vampiric (capturing grants one bonus move)"},
+	{"kind": "modifier", "value": "double", "rarity": "rare", "cost": 160, "desc": "[Modifier] Double (move twice)"},
+	{"kind": "movement", "value": "king", "rarity": "uncommon", "cost": 50, "desc": "[Movement] King (add a one-step royal stride)"},
+	{"kind": "movement", "value": "knight", "rarity": "uncommon", "cost": 70, "desc": "[Movement] Knight (add a knight's leap)"},
+	{"kind": "movement", "value": "bishop", "rarity": "uncommon", "cost": 70, "desc": "[Movement] Bishop (add diagonal sliding)"},
+	{"kind": "movement", "value": "rook", "rarity": "uncommon", "cost": 70, "desc": "[Movement] Rook (add orthogonal sliding)"},
+	{"kind": "movement", "value": "queen", "rarity": "rare", "cost": 140, "desc": "[Movement] Queen (add full diagonal+orthogonal sliding)"},
+	{"kind": "big", "value": "pawn", "rarity": "common", "cost": 20, "desc": "[Recruit] Big Pawn (Short Pawn becomes a full Pawn)"},
+	{"kind": "big", "value": "piece", "rarity": "uncommon", "cost": 50, "desc": "[Recruit] Big (remove a piece's \"short\" restriction)"},
+	{"kind": "add_pawn", "value": "", "rarity": "common", "cost": 30, "desc": "[Recruit] Refill Pawn (replace a slot you've lost a piece from)"},
+	{"kind": "grow_pawn", "value": "short", "rarity": "common", "cost": 40, "desc": "[Recruit] Grow Short Pawn (add a brand new pawn, one rank ahead)"},
+	{"kind": "grow_pawn", "value": "full", "rarity": "uncommon", "cost": 70, "desc": "[Recruit] Grow Pawn (add a brand new full pawn, one rank ahead)"},
 ]
+
+# --- Shelf tuning (everything here is a starting point for playtesting) ---
+const CARD_SLOTS = 2
+const PACK_SLOTS = 2
+const PACK_SIZE = 3           # cards revealed per pack; you keep one
+const REROLL_COST = 10
+const REROLL_STEP = 5         # each reroll in a visit costs this much more
+const UNCOMMON_CHANCE = 0.25
+const RARE_CHANCE = [0.05, 0.15]  # after floor 1 -> after the second-to-last floor
+
+# "kinds": which CARD_OFFERS kinds can be inside.
+const PACKS = {
+	"material": {"name": "Material Pack", "kinds": ["material"], "cost": 25},
+	"recruit":  {"name": "Recruit Pack",  "kinds": ["big", "add_pawn", "grow_pawn"], "cost": 30},
+	"movement": {"name": "Movement Pack", "kinds": ["movement"], "cost": 60},
+	"modifier": {"name": "Modifier Pack", "kinds": ["modifier"], "cost": 60},
+}
+
+const RARITY_COLORS = {
+	"common": Color(0.55, 0.62, 0.72),
+	"uncommon": Color(0.35, 0.75, 0.45),
+	"rare": Color(0.90, 0.35, 0.35),
+	"pack": Color(0.60, 0.45, 0.85),
+	"relic": Color(0.95, 0.75, 0.25),
+}
 
 # Downgrades: never sold, only listed in the Test Shop queue builder so they
 # can be put on a piece and played. Nothing in a real run hands these out yet.
@@ -89,8 +125,18 @@ const DOWNGRADE_OFFERS = [
 func _test_cards() -> Array:
 	return CARD_OFFERS + DOWNGRADE_OFFERS
 
-var _offers := []   # rolled offers this visit (cards + at most one relic) -- real-run flow only
-var _picking := -1  # index into _offers awaiting a target pick, or -1 for the main list -- real-run flow only
+# --- Real-run shelf state (one shop visit) ---
+var _cards := []           # CARD_OFFERS entries, null once bought
+var _packs := []           # PACKS keys, null once opened
+var _relic = null          # Globals.RELICS id, or null
+var _rerolls := 0          # paid rerolls this visit
+var _open_pack := []       # revealed cards while a pack is open (already paid for)
+var _open_pack_name := ""
+var _placing = null        # the card waiting for a target, or null
+var _placing_slot := -1    # its index in _cards, or -1 if it came out of a pack
+var _twin_first = null     # Twin card only: the first piece picked (a slot dict), in either flow
+var _shelf: Control = null
+var _info: Label = null    # hovered-piece description under the board
 
 # --- Test-mode queue/board state ---
 var _queue_spins := {}      # CARD_OFFERS index -> SpinBox, queue-builder screen
@@ -109,7 +155,10 @@ func _ready() -> void:
 	if RunState.test_mode:
 		_render_queue_builder()
 	else:
-		_roll_offers()
+		center_container.visible = false
+		get_viewport().size_changed.connect(_render_shop)
+		_roll_shelf()
+		_render_shop()
 
 
 func _exit_tree() -> void:
@@ -153,28 +202,38 @@ func _render_queue_builder() -> void:
 	title.text = "How many of each do you want to test?"
 	offers_box.add_child(title)
 
+	# The list is far taller than the window, so it scrolls.
+	var scroll = ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(760, get_viewport().get_visible_rect().size.y * 0.5)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	offers_box.add_child(scroll)
+	var list = VBoxContainer.new()
+	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(list)
+
 	var cards = _test_cards()
 	for i in cards.size():
 		var card = cards[i]
 		var row = HBoxContainer.new()
 		var lbl = Label.new()
 		lbl.text = card["desc"]
-		lbl.custom_minimum_size = Vector2(300, 0)
+		lbl.custom_minimum_size = Vector2(620, 0)
 		row.add_child(lbl)
 		var spin = SpinBox.new()
 		spin.min_value = 0
 		spin.max_value = 10
 		spin.value = 0
 		row.add_child(spin)
-		offers_box.add_child(row)
+		list.add_child(row)
 		_queue_spins[i] = spin
 
 	# Relics: tick to own them for the test battle (no purchase needed).
 	var relic_title = Label.new()
 	relic_title.text = "Relics to own while testing:"
-	offers_box.add_child(relic_title)
+	list.add_child(relic_title)
 	for id in Globals.RELICS:
 		var cb = CheckBox.new()
+		cb.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		cb.text = "%s: %s" % [Globals.RELICS[id]["name"], Globals.RELICS[id]["desc"]]
 		cb.button_pressed = RunState.has_relic(id)
 		cb.toggled.connect(func(on):
@@ -182,7 +241,7 @@ func _render_queue_builder() -> void:
 				RunState.add_relic(id)
 			else:
 				RunState.relics.erase(id))
-		offers_box.add_child(cb)
+		list.add_child(cb)
 
 	var start_btn = Button.new()
 	start_btn.text = "Start Testing"
@@ -215,12 +274,16 @@ func _start_board_test() -> void:
 # overlapping it.
 func _board_metrics() -> Dictionary:
 	var vp = get_viewport().get_visible_rect().size
+	if not RunState.test_mode:
+		# Real shop: just your own half, in the left 40% of the window.
+		var s = clampf(vp.x * 0.4 / 8.0, MIN_SQUARE, 110.0)
+		return {"square": s, "origin": Vector2(vp.x * 0.02, 90.0), "rows": SHOP_ROWS}
 	var avail_w = vp.x - 40.0
 	var avail_h = vp.y - HUD_HEIGHT - 20.0
 	var sq = clamp(min(avail_w, avail_h) / 8.0, MIN_SQUARE, MAX_SQUARE)
 	var board_px = sq * 8.0
 	var origin = Vector2((vp.x - board_px) / 2.0, HUD_HEIGHT)
-	return {"square": sq, "origin": origin}
+	return {"square": sq, "origin": origin, "rows": 8}
 
 
 # Rebuilds the on-screen board (checkered squares + piece sprites) from
@@ -231,14 +294,16 @@ func _build_board_visual() -> void:
 	var metrics = _board_metrics()
 	var sq = metrics["square"]
 	var origin = metrics["origin"]
+	var rows = metrics["rows"]
+	var lost = RunState.lost_slots().map(func(l): return Vector2i(l["file"], l["rank"]))
 
 	_board_bg = Control.new()
 	_board_bg.mouse_filter = Control.MOUSE_FILTER_IGNORE  # never steal clicks meant for a piece
 	add_child(_board_bg)
-	for rank in range(1, 9):
+	for rank in range(1, rows + 1):
 		for file in range(8):
 			var r = ColorRect.new()
-			r.position = origin + Vector2(file, 8 - rank) * sq
+			r.position = origin + Vector2(file, rows - rank) * sq
 			r.size = Vector2(sq, sq)
 			r.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			r.color = Color(0.82, 0.74, 0.60) if (rank + file) % 2 == 0 else Color(0.40, 0.30, 0.22)
@@ -246,25 +311,28 @@ func _build_board_visual() -> void:
 
 	_board_root = TestBoardStub.new()
 	add_child(_board_root)
-	for rank in range(1, 9):
+	for rank in range(1, rows + 1):
 		var row = RunState.army.get(rank, [])
 		for file in range(8):
 			var cell = row[file] if file < row.size() else null
 			if cell == null:
 				continue
-			_spawn_piece(cell, rank, file, origin, sq)
+			if Vector2i(file, rank) in lost:
+				_spawn_ghost(rank, file, origin, sq, rows)  # dead piece's slot (Refill Pawn target)
+				continue
+			_spawn_piece(cell, rank, file, origin, sq, rows)
 
 	# Blank growth-row squares have no piece to click -- give them a ghost
 	# marker so Grow Pawn/Grow Short Pawn actually have something clickable.
 	for slot in RunState.growth_slots():
-		_spawn_ghost(slot["rank"], slot["file"], origin, sq)
+		_spawn_ghost(slot["rank"], slot["file"], origin, sq, rows)
 
 
-func _spawn_piece(cell, rank: int, file: int, origin: Vector2, sq: float) -> void:
+func _spawn_piece(cell, rank: int, file: int, origin: Vector2, sq: float, rows: int) -> void:
 	var piece_type = cell["piece"] if cell is Dictionary else cell
 	var sprite_name = "white_" + Globals.give_piece_name_from_piece_type(piece_type)
 	var p = piece_scene.instantiate()
-	var pos = origin + Vector2(file, 8 - rank) * sq + Vector2(sq, sq) / 2.0
+	var pos = origin + Vector2(file, rows - rank) * sq + Vector2(sq, sq) / 2.0
 	_board_root.add_child(p)
 	# Pure display + click-target: legal_moves stays empty forever, so
 	# piece.gd's own pickup/drag _process() logic never triggers. Clicking is
@@ -274,6 +342,7 @@ func _spawn_piece(cell, rank: int, file: int, origin: Vector2, sq: float) -> voi
 	# CollisionObject2D.input_event signal, which nothing else in this
 	# project actually relies on and turned out not to fire here.
 	p.initialize(true, sprite_name, _square(rank, file), piece_type, pos)
+	p.origin = _square(rank, file)  # the per-run counter badges read it
 	# piece.tscn's art is drawn at a fixed pixel size (2x the 16px atlas tiles
 	# = 32px) regardless of our square size, so scale it to actually fill a
 	# differently-sized square instead of floating at a mismatched scale.
@@ -285,9 +354,9 @@ func _spawn_piece(cell, rank: int, file: int, origin: Vector2, sq: float) -> voi
 	_board_pieces.append({"node": p, "rank": rank, "file": file, "piece_type": piece_type})
 
 
-func _spawn_ghost(rank: int, file: int, origin: Vector2, sq: float) -> void:
+func _spawn_ghost(rank: int, file: int, origin: Vector2, sq: float, rows: int) -> void:
 	var g = GhostMarker.new()
-	g.position = origin + Vector2(file, 8 - rank) * sq + Vector2(sq, sq) / 2.0
+	g.position = origin + Vector2(file, rows - rank) * sq + Vector2(sq, sq) / 2.0
 	g.size = sq * 0.25
 	_board_root.add_child(g)
 	_board_pieces.append({"node": g, "rank": rank, "file": file, "piece_type": null})
@@ -361,14 +430,22 @@ func _update_piece_validity_visuals(card) -> void:
 # Human-readable list of which pieces a card can currently land on, for the
 # on-screen hint (materials/modifiers take anything, so just say so).
 func _valid_target_hint(card) -> String:
+	if card["value"] == "twin":
+		return "the first of two pieces" if _twin_first == null else "its twin (the first is on %s)" % _square(_twin_first["rank"], _twin_first["file"])
 	if card["kind"] == "modifier" and card["value"] in Globals.NON_ROYAL_MODIFIERS:
 		return "any non-royal piece"
+	if card["kind"] == "material" and card["value"] == "iron":
+		return "any non-royal piece"
+	if card["value"] == "apprentice":
+		return "any short piece"
 	if card["kind"] == "material" or card["kind"] == "modifier":
 		return "any piece"
 	if card["kind"] == "add_pawn":
 		return "an empty slot where you've lost a piece this run"
 	if card["kind"] == "grow_pawn":
 		return "a blank square one rank ahead of your pawn row"
+	if card["kind"] == "big" and card["value"] == "pawn":
+		return "Shortpawn"
 	var table = Globals.BIG_UPGRADES if card["kind"] == "big" else Globals.MOVEMENT_UPGRADES.get(card["value"], {})
 	var names = []
 	for pt in table:
@@ -390,30 +467,45 @@ func _valid_target_hint(card) -> String:
 var _awaiting_click := false
 
 func _process(_delta: float) -> void:
+	if _info != null:
+		_update_info()
 	if not _awaiting_click or _board_pieces.is_empty():
 		return
 	if not Input.is_action_just_pressed("left_click"):
 		return
+	var entry = _entry_under_mouse()
+	if entry != null:
+		_on_board_piece_clicked(entry["rank"], entry["file"], entry["piece_type"])
+
+
+func _entry_under_mouse() -> Variant:
 	var metrics = _board_metrics()
-	var origin = metrics["origin"]
 	var sq = metrics["square"]
-	var rel = get_viewport().get_mouse_position() - origin
-	if rel.x < 0.0 or rel.y < 0.0 or rel.x >= sq * 8.0 or rel.y >= sq * 8.0:
-		return
+	var rows = metrics["rows"]
+	var rel = get_viewport().get_mouse_position() - metrics["origin"]
+	if rel.x < 0.0 or rel.y < 0.0 or rel.x >= sq * 8.0 or rel.y >= sq * rows:
+		return null
 	var file = int(rel.x / sq)
-	var rank = 8 - int(rel.y / sq)
+	var rank = rows - int(rel.y / sq)
 	for entry in _board_pieces:
 		if entry["rank"] == rank and entry["file"] == file:
-			_on_board_piece_clicked(rank, file, entry["piece_type"])
-			return
+			return entry
+	return null
 
 
 func _on_board_piece_clicked(rank: int, file: int, piece_type) -> void:
+	if not RunState.test_mode:
+		_place_card(rank, file, piece_type)
+		return
 	if _queue_pos >= _queue.size():
 		return
 	var card = _queue[_queue_pos]
 	if not _target_ok(card, piece_type, rank, file):
 		return  # not a legal target for the card currently being tested
+	if card["value"] == "twin" and _twin_first == null:
+		_twin_first = {"rank": rank, "file": file}
+		_show_current_queue_item()
+		return
 	_awaiting_click = false
 	_show_confirm(card, {"rank": rank, "file": file, "piece": piece_type})
 
@@ -433,7 +525,9 @@ func _show_confirm(card, slot) -> void:
 	row.add_child(yes_btn)
 	var no_btn = Button.new()
 	no_btn.text = "No"
-	no_btn.pressed.connect(_show_current_queue_item)
+	no_btn.pressed.connect(func():
+		_twin_first = null
+		_show_current_queue_item())
 	row.add_child(no_btn)
 	hud.add_child(row)
 
@@ -445,6 +539,7 @@ func _confirm_queue_apply(slot) -> void:
 
 
 func _advance_queue() -> void:
+	_twin_first = null
 	_queue_pos += 1
 	_build_board_visual()  # a piece's type may have changed -- re-render from RunState.army
 	_show_current_queue_item()
@@ -473,6 +568,9 @@ func _apply_card(card, slot) -> void:
 	match card["kind"]:
 		"material":
 			RunState.set_material(slot["rank"], slot["file"], card["value"])
+		"modifier" when card["value"] == "twin":
+			RunState.add_twins(_twin_first["rank"], _twin_first["file"], slot["rank"], slot["file"])
+			_twin_first = null
 		"modifier":
 			RunState.add_modifier(slot["rank"], slot["file"], card["value"])
 		"movement":
@@ -486,28 +584,56 @@ func _apply_card(card, slot) -> void:
 
 
 # =====================================================================
-# REAL RUN: original roll/buy flow, untouched
+# REAL RUN: 2 random cards + 2 sealed packs + 1 relic
 # =====================================================================
 
-func _roll_offers() -> void:
-	_offers.clear()
-	_picking = -1
+func _roll_shelf() -> void:
+	_rerolls = 0
+	_cards = _roll_cards(CARD_OFFERS, CARD_SLOTS)
+	_packs = []
+	for id in PACKS:
+		if _pack_pool(id).size() >= 2:  # nothing to choose between otherwise
+			_packs.append(id)
+	_packs.shuffle()
+	_packs.resize(mini(PACK_SLOTS, _packs.size()))
+	_relic = _roll_relic()
 
-	var relic = _roll_relic()
-	if relic != null:
-		_offers.append(relic)
 
-	var pool = CARD_OFFERS.duplicate()
-	pool.shuffle()
-	var added = 0
-	for card in pool:
-		if added >= 3:
-			break
-		if _card_is_offerable(card):
-			_offers.append(card)
-			added += 1
+func _pack_pool(id) -> Array:
+	return CARD_OFFERS.filter(func(c): return c["kind"] in PACKS[id]["kinds"] and _card_is_offerable(c))
 
-	_render_offers()
+
+# Up to `count` different cards from `pool`: rarity first, then a card of it.
+func _roll_cards(pool: Array, count: int) -> Array:
+	var left = pool.filter(_card_is_offerable)
+	var out = []
+	while out.size() < count and not left.is_empty():
+		var weights = _rarity_weights()
+		var total = 0.0
+		var present = {}
+		for c in left:
+			present[c["rarity"]] = weights[c["rarity"]]
+		for r in present:
+			total += present[r]
+		var roll = randf() * total
+		var rarity = present.keys().back()
+		for r in present:
+			roll -= present[r]
+			if roll < 0.0:
+				rarity = r
+				break
+		var card = left.filter(func(c): return c["rarity"] == rarity).pick_random()
+		out.append(card)
+		left.erase(card)
+	return out
+
+
+# Rares get likelier the deeper you are (RunState.floor is already the NEXT
+# floor here, so the first shop is floor 2 and the last is FLOOR_COUNT).
+func _rarity_weights() -> Dictionary:
+	var t = clampf(float(RunState.floor - 2) / float(RunState.FLOOR_COUNT - 2), 0.0, 1.0)
+	var rare = lerpf(RARE_CHANCE[0], RARE_CHANCE[1], t)
+	return {"common": 1.0 - UNCOMMON_CHANCE - rare, "uncommon": UNCOMMON_CHANCE, "rare": rare}
 
 
 # False if this card has zero legal targets right now -- e.g. Big with no
@@ -515,25 +641,17 @@ func _roll_offers() -> void:
 # row already full. Any card-sampling path (this roll, and eventually pack
 # contents) must gate on this so a dead option can never actually be offered.
 func _card_is_offerable(card) -> bool:
-	return not _valid_targets(card, _slots_for(card)).is_empty()
+	return _valid_targets(card, _slots_for(card)).size() >= (2 if card["value"] == "twin" else 1)
 
 
-# A relic offer for a random unowned relic (null if you own them all).
-func _roll_relic():
+# A random unowned relic id (null if you own them all).
+func _roll_relic() -> Variant:
 	var available = []
 	for id in Globals.RELICS:
-		if not RunState.has_relic(id):
+		# Cursebreaker does nothing until floors actually roll curses.
+		if not RunState.has_relic(id) and id != "cursebreaker":
 			available.append(id)
-	if available.is_empty():
-		return null
-	var id = available[randi() % available.size()]
-	var r = Globals.RELICS[id]
-	return {
-		"kind": "relic",
-		"relic_id": id,
-		"cost": r["cost"],
-		"desc": "RELIC — %s: %s" % [r["name"], r["desc"]],
-	}
+	return null if available.is_empty() else available.pick_random()
 
 
 # Refill Pawn's valid targets are LOST slots; Grow Pawn's are blank GROWTH
@@ -576,113 +694,359 @@ func _target_ok(card, piece_type, rank: int = -9999, file: int = -9999) -> bool:
 		return false
 	match card["kind"]:
 		"material":
-			return true
+			if _has_upgrade(card, rank, file):
+				return false
+			return card["value"] != "iron" or not Globals.is_royal(piece_type)  # an iron king could never be mated
 		"modifier":
+			if _has_upgrade(card, rank, file):
+				return false
+			if card["value"] == "twin" and _twin_first != null and _twin_first["rank"] == rank and _twin_first["file"] == file:
+				return false  # needs a second, different piece
+			if card["value"] == "apprentice":
+				return Globals.BIG_UPGRADES.has(piece_type)
 			# A respawning / vanishing / defecting / walled-off royal would break
 			# checkmate and extinction detection outright (see NON_ROYAL_MODIFIERS).
 			if card["value"] in Globals.NON_ROYAL_MODIFIERS and Globals.PIECE_REGISTRY.get(piece_type, {}).get("royal", false):
 				return false
 			return true
 		"movement":
-			return Globals.MOVEMENT_UPGRADES.get(card["value"], {}).has(piece_type)
+			var result = Globals.MOVEMENT_UPGRADES.get(card["value"], {}).get(piece_type)
+			if result == null or not _has_art(result):
+				return false
+			return Globals.is_royal(piece_type) or not Globals.is_royal(result) or _can_be_royal(rank, file)
 		"big":
-			return Globals.BIG_UPGRADES.has(piece_type)
+			if card["value"] == "pawn":
+				return piece_type == Globals.Piece_Type_ENUMs.SHORTPAWN
+			return Globals.BIG_UPGRADES.has(piece_type) and piece_type != Globals.Piece_Type_ENUMs.SHORTPAWN
 	return false
 
 
-# Deckbuilder-style: you pay once to OWN the card, then placement is free --
-# the price never depends on which piece you land it on.
-func _card_cost(offer) -> int:
-	return offer["cost"]
+# The piece already carries this exact material/modifier -- buying it again
+# would do nothing.
+func _has_upgrade(card, rank: int, file: int) -> bool:
+	var cell = _army_cell(rank, file)
+	if not (cell is Dictionary):
+		return false
+	if card["kind"] == "material":
+		return cell.get("material", "") == card["value"]
+	return card["value"] in cell.get("modifiers", [])
 
 
-func _render_offers() -> void:
-	for c in offers_box.get_children():
-		c.queue_free()
-	gold_label.text = "Gold: %d" % RunState.gold
-	# Loaded Dice: one free reroll of this visit's whole offer list per floor.
+# King Movement turns a normal piece royal -- not allowed on one carrying
+# something a royal can't have (iron, zombie, ...).
+func _can_be_royal(rank: int, file: int) -> bool:
+	var cell = _army_cell(rank, file)
+	if not (cell is Dictionary):
+		return true
+	if cell.get("material", "") in ["iron", "stone"]:
+		return false
+	for m in cell.get("modifiers", []):
+		if m in Globals.NON_ROYAL_MODIFIERS:
+			return false
+	return true
+
+
+func _army_cell(rank: int, file: int) -> Variant:
+	var row = RunState.army.get(rank, [])
+	return row[file] if file >= 0 and file < row.size() else null
+
+
+# False for a piece with no sprite yet (currently Royal Queen) -- it would be
+# invisible on the board, so nothing may turn into one until the art exists.
+var _sprite_frames: SpriteFrames = null
+
+func _has_art(piece_type) -> bool:
+	if _sprite_frames == null:
+		var p = piece_scene.instantiate()
+		_sprite_frames = p.get_node("Sprite2D").sprite_frames
+		p.free()
+	return _sprite_frames.has_animation("white_" + Globals.give_piece_name_from_piece_type(piece_type))
+
+
+func _reroll_cost() -> int:
 	if RunState.has_relic("loaded_dice") and RunState.dice_used_floor != RunState.floor:
-		var reroll = Button.new()
-		reroll.text = "Reroll the shop (Loaded Dice, free once this floor)"
-		reroll.pressed.connect(func():
-			RunState.dice_used_floor = RunState.floor
-			_roll_offers())
-		offers_box.add_child(reroll)
-	if _offers.is_empty():
-		var none = Label.new()
-		none.text = "Nothing left to buy."
-		offers_box.add_child(none)
-		return
-	for i in _offers.size():
-		var offer = _offers[i]
-		var btn = Button.new()
-		btn.name = "Offer%d" % i
-		btn.text = offer["desc"] if offer["kind"] == "relic" else "%s   —   %d g   —   pick a piece" % [offer["desc"], _card_cost(offer)]
-		btn.disabled = RunState.gold < _card_cost(offer)
-		btn.pressed.connect(_on_offer_pressed.bind(i))
-		offers_box.add_child(btn)
+		return 0  # Loaded Dice: the first reroll each floor is free
+	return REROLL_COST + REROLL_STEP * _rerolls
 
 
-func _on_offer_pressed(i: int) -> void:
-	var offer = _offers[i]
-	if offer["kind"] == "relic":
-		_buy_relic(i)
-		return
-	_picking = i
-	_render_target_picker()
-
-
-func _render_target_picker() -> void:
-	for c in offers_box.get_children():
-		c.queue_free()
-	var offer = _offers[_picking]
-	var slots = _valid_targets(offer, _slots_for(offer))
-	var cost = _card_cost(offer)
-
-	var title = Label.new()
-	title.text = "Apply %s (%d g) to:" % [offer["desc"], cost]
-	offers_box.add_child(title)
-
-	for slot in slots:
-		var sq = _square(slot["rank"], slot["file"])
-		var label = "Empty slot (%s)" % sq if offer["kind"] in ["add_pawn", "grow_pawn"] else "%s (%s)" % [Globals.give_piece_name_from_piece_type(slot["piece"]), sq]
-		var btn = Button.new()
-		btn.text = label
-		btn.disabled = RunState.gold < cost
-		btn.pressed.connect(_confirm_purchase.bind(slot))
-		offers_box.add_child(btn)
-
-	var cancel = Button.new()
-	cancel.text = "Cancel"
-	cancel.pressed.connect(_cancel_picking)
-	offers_box.add_child(cancel)
-
-
-func _cancel_picking() -> void:
-	_picking = -1
-	_render_offers()
-
-
-func _confirm_purchase(slot) -> void:
-	var offer = _offers[_picking]
-	var cost = _card_cost(offer)
+func _on_reroll() -> void:
+	var cost = _reroll_cost()
 	if RunState.gold < cost:
 		return
-	RunState.add_gold(-cost, "shop")
-	_apply_card(offer, slot)
-	_offers.remove_at(_picking)
-	_picking = -1
-	_render_offers()
+	if cost == 0:
+		RunState.dice_used_floor = RunState.floor
+	else:
+		RunState.add_gold(-cost, "reroll")
+		_rerolls += 1
+	_cards = _roll_cards(CARD_OFFERS, CARD_SLOTS)
+	_render_shop()
 
 
-func _buy_relic(i: int) -> void:
-	var offer = _offers[i]
-	if RunState.gold < offer["cost"]:
+func _on_card_pressed(i: int) -> void:
+	if _cards[i] == null or RunState.gold < _cards[i]["cost"]:
 		return
-	RunState.add_gold(-offer["cost"], "shop")
-	RunState.add_relic(offer["relic_id"])
-	_offers.remove_at(i)
-	_render_offers()
+	_placing = _cards[i]
+	_placing_slot = i
+	_render_shop()
+
+
+func _on_pack_pressed(i: int) -> void:
+	var id = _packs[i]
+	if id == null or RunState.gold < PACKS[id]["cost"]:
+		return
+	var contents = _roll_cards(_pack_pool(id), PACK_SIZE)
+	if contents.is_empty():
+		return  # every target went away since the shelf was rolled
+	RunState.add_gold(-PACKS[id]["cost"], "pack")
+	_packs[i] = null
+	_open_pack = contents
+	_open_pack_name = PACKS[id]["name"]
+	_render_shop()
+
+
+func _on_pack_card_pressed(i: int) -> void:
+	_placing = _open_pack[i]
+	_placing_slot = -1
+	_render_shop()
+
+
+func _on_relic_pressed() -> void:
+	if _relic == null or RunState.gold < Globals.RELICS[_relic]["cost"]:
+		return
+	RunState.add_gold(-Globals.RELICS[_relic]["cost"], "shop")
+	RunState.add_relic(_relic)
+	_relic = null
+	_render_shop()
+
+
+# A square was clicked while a card is waiting for its target. Shelf cards are
+# paid for here, so backing out never costs anything; pack cards already were.
+func _place_card(rank: int, file: int, piece_type) -> void:
+	if _placing == null or not _target_ok(_placing, piece_type, rank, file):
+		return
+	if _placing["value"] == "twin" and _twin_first == null:
+		_twin_first = {"rank": rank, "file": file}
+		_render_shop()
+		return
+	if _placing_slot >= 0:
+		if RunState.gold < _placing["cost"]:
+			return
+		RunState.add_gold(-_placing["cost"], "shop")
+		_cards[_placing_slot] = null
+	else:
+		_open_pack = []
+	_apply_card(_placing, {"rank": rank, "file": file, "piece": piece_type})
+	_placing = null
+	_render_shop()
+
+
+# --- Real-run rendering: rebuilt from the state above after every click ---
+
+func _render_shop() -> void:
+	_build_board_visual()
+	_highlight_targets()
+	_awaiting_click = _placing != null
+	if _shelf != null:
+		_shelf.queue_free()
+	var vp = get_viewport().get_visible_rect().size
+	_shelf = Control.new()
+	_shelf.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_shelf.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_shelf)
+
+	var metrics = _board_metrics()
+	_text(_shelf, "Floor %d cleared" % (RunState.floor - 1), 24).position = Vector2(vp.x * 0.02, 24)
+	_info = _text(_shelf, "", 15)
+	_info.position = metrics["origin"] + Vector2(0, metrics["square"] * metrics["rows"] + 14)
+	_info.custom_minimum_size = Vector2(metrics["square"] * 8.0, 0)
+	_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+
+	var col = VBoxContainer.new()
+	col.position = Vector2(vp.x * 0.45, 24)
+	col.size = Vector2(vp.x * 0.53, vp.y - 48)
+	col.add_theme_constant_override("separation", 10)
+	_shelf.add_child(col)
+	var gold = _text(col, "Gold: %d" % RunState.gold, 24)
+	gold.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+
+	if _placing != null:
+		_render_placing(col)
+	elif not _open_pack.is_empty():
+		_render_open_pack(col)
+	else:
+		_render_shelf(col)
+
+
+func _render_shelf(col: VBoxContainer) -> void:
+	var head = HBoxContainer.new()
+	col.add_child(head)
+	_text(head, "Cards", 18).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var cost = _reroll_cost()
+	var reroll = _button(head, "Reroll (free)" if cost == 0 else "Reroll (%dg)" % cost, _on_reroll)
+	reroll.name = "Reroll"
+	reroll.disabled = RunState.gold < cost
+	var cards = _row(col)
+	for i in _cards.size():
+		var c = _cards[i]
+		if c == null:
+			_sold(cards)
+		else:
+			var t = _card_text(c)
+			_face(cards, t["name"], "%s %s" % [c["rarity"].capitalize(), t["type"]], t["text"], c["rarity"], c["cost"], _on_card_pressed.bind(i))
+
+	_text(col, "Packs and relic", 18)
+	var row = _row(col)
+	for i in _packs.size():
+		if _packs[i] == null:
+			_sold(row)
+		else:
+			var p = PACKS[_packs[i]]
+			_face(row, p["name"], "Sealed", "Reveals %d cards. Keep 1." % PACK_SIZE, "pack", p["cost"], _on_pack_pressed.bind(i))
+	if _relic == null:
+		_sold(row)
+	else:
+		var r = Globals.RELICS[_relic]
+		_face(row, r["name"], "Relic", r["desc"], "relic", r["cost"], _on_relic_pressed)
+
+	var next = _button(col, "Next floor: %s" % RunState._floor_config(RunState.floor)["name"], _on_next_floor_pressed)
+	next.name = "NextFloor"
+	next.custom_minimum_size = Vector2(0, 44)
+
+
+func _render_open_pack(col: VBoxContainer) -> void:
+	_text(col, "%s: keep one" % _open_pack_name, 18)
+	var row = _row(col)
+	for i in _open_pack.size():
+		var c = _open_pack[i]
+		var t = _card_text(c)
+		_face(row, t["name"], "%s %s" % [c["rarity"].capitalize(), t["type"]], t["text"], c["rarity"], -1, _on_pack_card_pressed.bind(i))
+	_button(col, "Skip (keep nothing)", func():
+		_open_pack = []
+		_render_shop())
+
+
+func _render_placing(col: VBoxContainer) -> void:
+	var t = _card_text(_placing)
+	_text(col, "Place %s" % t["name"], 22)
+	_wrapped(col, t["text"], 16)
+	var prompt = "Click a highlighted square on your board."
+	if _placing["value"] == "twin":
+		prompt = "Pick the first twin." if _twin_first == null else "Now pick its twin (the first is on %s)." % _square(_twin_first["rank"], _twin_first["file"])
+	_wrapped(col, prompt, 16)
+	_button(col, "Back", func():
+		_twin_first = null
+		_placing = null
+		_render_shop())
+
+
+# Dim everything the card being placed can't go on; empty-square markers only
+# show while they're actually targets.
+func _highlight_targets() -> void:
+	var metrics = _board_metrics()
+	var sq = metrics["square"]
+	for entry in _board_pieces:
+		var ok = _placing != null and _target_ok(_placing, entry["piece_type"], entry["rank"], entry["file"])
+		if ok:  # tint the square too: material shaders ignore the dimming below
+			var tint = ColorRect.new()
+			tint.position = metrics["origin"] + Vector2(entry["file"], metrics["rows"] - entry["rank"]) * sq
+			tint.size = Vector2(sq, sq)
+			tint.color = Color(0.3, 0.9, 0.4, 0.45)
+			tint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			_board_bg.add_child(tint)
+		if entry["node"] is GhostMarker:
+			entry["node"].visible = ok
+		else:
+			entry["node"].modulate = Color.WHITE if ok or _placing == null else Color(0.35, 0.35, 0.35)
+
+
+func _update_info() -> void:
+	var entry = _entry_under_mouse()
+	if entry == null or entry["piece_type"] == null:
+		_info.text = "Hover a piece to see its upgrades."
+		return
+	var lines = ["%s (%s)" % [Globals.give_piece_name_from_piece_type(entry["piece_type"]).capitalize(), _square(entry["rank"], entry["file"])]]
+	var cell = _army_cell(entry["rank"], entry["file"])
+	if cell is Dictionary:
+		if cell.get("material", "") != "":
+			lines.append("%s" % cell["material"].capitalize())
+		for m in cell.get("modifiers", []):
+			lines.append("%s: %s" % [m.capitalize(), Globals.MODIFIERS[m]["desc"]])
+			if m == "twin":
+				lines[-1] += " (%s)" % RunState.twins.get(_square(entry["rank"], entry["file"]), "?")
+	_info.text = "\n".join(lines)
+
+
+# "[Type] Name (text)" -> its three parts.
+func _card_text(card) -> Dictionary:
+	var d: String = card["desc"]
+	var close = d.find("] ")
+	var open = d.find(" (", close)
+	var text = d.substr(open + 2, d.length() - open - 3)
+	return {
+		"type": d.substr(1, close - 1),
+		"name": d.substr(close + 2, open - close - 2),
+		"text": text.left(1).to_upper() + text.substr(1),
+	}
+
+
+# One card/pack/relic tile. cost < 0 = already paid for.
+func _face(parent: Node, title: String, subtitle: String, text: String, color_key: String, cost: int, on_buy: Callable) -> void:
+	var panel = _tile(parent, RARITY_COLORS[color_key])
+	var box = VBoxContainer.new()
+	panel.add_child(box)
+	_wrapped(box, title, 18)
+	_wrapped(box, subtitle, 13).add_theme_color_override("font_color", RARITY_COLORS[color_key])
+	_wrapped(box, text, 14).size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var btn = _button(box, "Take" if cost < 0 else "%dg" % cost, on_buy)
+	btn.disabled = RunState.gold < cost
+
+
+func _sold(parent: Node) -> void:
+	_wrapped(_tile(parent, Color(0.25, 0.25, 0.3)), "Sold", 16).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+
+
+func _tile(parent: Node, border: Color) -> PanelContainer:
+	var style = StyleBoxFlat.new()
+	style.bg_color = Color(0.13, 0.13, 0.18)
+	style.border_color = border
+	style.set_border_width_all(2)
+	style.set_corner_radius_all(6)
+	style.set_content_margin_all(10)
+	var panel = PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", style)
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	parent.add_child(panel)
+	return panel
+
+
+func _row(parent: Node) -> HBoxContainer:
+	var row = HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	row.custom_minimum_size = Vector2(0, 190)
+	parent.add_child(row)
+	return row
+
+
+func _text(parent: Node, text: String, font_size: int) -> Label:
+	var l = Label.new()
+	l.text = text
+	l.add_theme_font_size_override("font_size", font_size)
+	parent.add_child(l)
+	return l
+
+
+func _wrapped(parent: Node, text: String, font_size: int) -> Label:
+	var l = _text(parent, text, font_size)
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	return l
+
+
+func _button(parent: Node, text: String, on_press: Callable) -> Button:
+	var b = Button.new()
+	b.text = text
+	b.pressed.connect(on_press)
+	parent.add_child(b)
+	return b
 
 
 func _square(rank, file) -> String:

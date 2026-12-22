@@ -15,6 +15,8 @@ var relics := []           # owned relic ids (run-wide passives, see Globals.REL
 var test_mode := false     # debug: shop shows every card/relic, no rolling/filtering, repeat buys allowed
 var test_hotseat := false  # debug: next battle is human-vs-human instead of vs the AI
 var veteran_kills := {}    # army origin square -> captures made by a "veteran" piece this run
+var apprentice_captures := {}  # army origin square -> captures made by an "apprentice" piece this run
+var twins := {}            # army origin square -> its twin's origin square (both directions)
 var dice_used_floor := -1  # Loaded Dice: the floor whose shop already used its free reroll
 
 # --- AI difficulty (Elo) ---
@@ -35,6 +37,8 @@ func start_run():
 	lost_origins = []
 	relics = []
 	veteran_kills = {}
+	apprentice_captures = {}
+	twins = {}
 	dice_used_floor = -1
 	army = _default_army()
 	gold_changed.emit(gold)
@@ -57,6 +61,8 @@ func start_test_shop():
 	lost_origins = []
 	relics = []
 	veteran_kills = {}
+	apprentice_captures = {}
+	twins = {}
 	dice_used_floor = -1
 	army = _default_army()
 	gold_changed.emit(gold)
@@ -72,6 +78,30 @@ func advance():
 		var slot = lost_slots()[randi() % lost_origins.size()]
 		add_pawn(slot["rank"], slot["file"])
 		print("[run] Field Medic restored the slot at %s" % slot["origin"])
+	_graduate_apprentices()
+
+
+# Apprentice modifier: enough captures and the short piece grows up (the same
+# result as a Big card), spending the tag.
+func _graduate_apprentices():
+	for slot in army_slots():
+		var cell = army[slot["rank"]][slot["file"]]
+		if not (cell is Dictionary) or "apprentice" not in cell.get("modifiers", []):
+			continue
+		var origin = "%s%d" % [String.chr(97 + slot["file"]), slot["rank"]]
+		if apprentice_captures.get(origin, 0) < Globals.MODIFIERS["apprentice"]["captures"]:
+			continue
+		if not Globals.BIG_UPGRADES.has(slot["piece"]):
+			continue
+		transform(slot["rank"], slot["file"], Globals.BIG_UPGRADES[slot["piece"]])
+		army[slot["rank"]][slot["file"]]["modifiers"].erase("apprentice")
+		apprentice_captures.erase(origin)
+		print("[run] Apprentice at %s graduated" % origin)
+
+
+func add_apprentice_capture(origin):
+	if origin != "":
+		apprentice_captures[origin] = apprentice_captures.get(origin, 0) + 1
 
 
 # Veteran modifier: a capture made by the piece from this army slot.
@@ -113,6 +143,8 @@ func lose_piece(origin):
 		print("[run] Insurance Policy saved the piece from %s (relic consumed)" % origin)
 		return
 	lost_origins.append(origin)
+	_break_twins(origin)
+	apprentice_captures.erase(origin)
 	veteran_kills.erase(origin)  # whatever refills this slot later starts fresh
 	print("[run] permanently lost the piece from %s" % origin)
 
@@ -418,8 +450,8 @@ func army_slots():
 	for rank in army:
 		for file in army[rank].size():
 			var cell = army[rank][file]
-			if cell == null:
-				continue
+			if cell == null or "%s%d" % [String.chr(97 + file), rank] in lost_origins:
+				continue  # empty, or a dead piece's slot waiting for a refill
 			var piece = cell["piece"] if cell is Dictionary else cell
 			slots.append({"rank": rank, "file": file, "piece": piece})
 	return slots
@@ -439,10 +471,61 @@ func set_material(rank, file, material):
 func add_modifier(rank, file, modifier):
 	var d = _cell_dict(rank, file)
 	var mods = d.get("modifiers", []).duplicate()
+	if modifier == "apprentice" and modifier not in mods:
+		apprentice_captures.erase("%s%d" % [String.chr(97 + file), rank])
 	if modifier not in mods:
 		mods.append(modifier)
 	d["modifiers"] = mods
 	army[rank][file] = d
+
+
+# Twin card: tag both pieces and remember the pairing.
+func add_twins(rank_a, file_a, rank_b, file_b):
+	add_modifier(rank_a, file_a, "twin")
+	add_modifier(rank_b, file_b, "twin")
+	var a = "%s%d" % [String.chr(97 + file_a), rank_a]
+	var b = "%s%d" % [String.chr(97 + file_b), rank_b]
+	twins[a] = b
+	twins[b] = a
+
+
+# A twin was lost for good: the survivor loses the (now useless) tag, so it can
+# be paired up again.
+func _break_twins(origin):
+	if not twins.has(origin):
+		return
+	var other = twins[origin]
+	twins.erase(origin)
+	twins.erase(other)
+	var cell = army_cell(other)
+	if cell is Dictionary and cell.has("modifiers"):
+		cell["modifiers"].erase("twin")
+
+
+# The army cell a piece started the battle on (null if it isn't an army slot).
+func army_cell(origin):
+	if origin == "":
+		return null
+	var row = army.get(int(origin.substr(1)), [])
+	var file = origin.unicode_at(0) - "a".unicode_at(0)
+	return row[file] if file >= 0 and file < row.size() else null
+
+
+# True Mimic modifier: this army slot permanently becomes `new_piece`, spending the
+# tag. Returns the old cell so undo can put it back (null = nothing changed).
+func mimic(origin, new_piece):
+	var cell = army_cell(origin)
+	if not in_run or not (cell is Dictionary) or "true_mimic" not in cell.get("modifiers", []):
+		return null
+	var d = cell.duplicate(true)
+	d["piece"] = new_piece
+	d["modifiers"].erase("true_mimic")
+	set_army_cell(origin, d)
+	return cell
+
+
+func set_army_cell(origin, cell):
+	army[int(origin.substr(1))][origin.unicode_at(0) - "a".unicode_at(0)] = cell
 
 
 func transform(rank, file, new_piece):

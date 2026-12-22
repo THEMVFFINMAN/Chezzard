@@ -51,6 +51,8 @@ var brittle_stage = 0
 
 # Per-battle modifier state, set/cleared by board.gd.
 var swap_used = false          # Swap: its one swap this battle is spent
+var avenge_ready = false       # Avenger: a friendly died, its next move earns a bonus move
+var recall_used = false        # Recall: its one jump home this battle is spent
 var sanctuary_used = false     # Sanctuary: its one protected turn this battle is spent
 var sanctuary_active = false   # Sanctuary: uncapturable for the current enemy turn
 var wimp_count = 0             # Wimp: consecutive own turns started under attack
@@ -204,6 +206,36 @@ func _draw():
 		_draw_badge(Vector2(12, 12), str(RunState.veteran_kills.get(origin, 0)))
 	if has_modifier("sanctuary") and not sanctuary_used:
 		_draw_badge(Vector2(-12, 12), "H")
+	if has_modifier("headhunter"):
+		_draw_badge(Vector2(12, 12), "K")
+	if has_modifier("giant_slayer"):
+		_draw_badge(Vector2(12, 12), "^")
+	if has_modifier("herald"):
+		_draw_badge(Vector2(12, 12), "+")
+	if has_modifier("nest_egg"):
+		_draw_badge(Vector2(-12, 12), "E")
+	if has_modifier("pathfinder"):
+		_draw_badge(Vector2(-12, 12), "F")
+	if has_modifier("heirloom"):
+		_draw_badge(Vector2(-12, 12), "L")
+	if has_modifier("recall") and not recall_used:
+		_draw_badge(Vector2(-12, 12), "B")
+	if has_modifier("lone_wolf"):
+		_draw_badge(Vector2(-12, 12), "1")
+	if has_modifier("gambler"):
+		_draw_badge(Vector2(12, 12), "?")
+	if has_modifier("twin"):
+		_draw_badge(Vector2(-12, 12), "=")
+	if has_modifier("mimic"):
+		_draw_badge(Vector2(12, -12), "m")
+	if has_modifier("true_mimic"):
+		_draw_badge(Vector2(12, -12), "&")
+	if has_modifier("avenger"):
+		_draw_badge(Vector2(12, -12), "J")
+		if avenge_ready:
+			draw_arc(Vector2.ZERO, 16.0, 0.0, TAU, 32, Color(1, 0.45, 0.1, 1), 3.0)
+	if has_modifier("apprentice"):
+		_draw_badge(Vector2(12, 12), str(RunState.apprentice_captures.get(origin, 0)))
 	if has_modifier("cursed_gold"):
 		_draw_badge(Vector2(12, 12), "$")
 	if has_modifier("rusted"):
