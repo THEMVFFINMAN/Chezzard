@@ -13,6 +13,7 @@ var lost_origins := []     # army start-squares lost permanently (e.g. blood dea
 var army := {}             # persistent white layout { rank: [cells] }
 var relics := []           # owned relic ids (run-wide passives, see Globals.RELICS)
 var test_mode := false     # debug: shop shows every card/relic, no rolling/filtering, repeat buys allowed
+var test_effect := ""      # debug: Globals.EFFECTS id forced onto the Test Shop's battle
 var test_hotseat := false  # debug: next battle is human-vs-human instead of vs the AI
 var veteran_kills := {}    # army origin square -> captures made by a "veteran" piece this run
 var apprentice_captures := {}  # army origin square -> captures made by an "apprentice" piece this run
@@ -246,18 +247,55 @@ func _apply_relic_battle_effects(cfg):
 		cfg["opening_book"] = 1  # one bonus move = 2 moves before the enemy's first
 
 
-# --- Opponent effects (Globals.EFFECTS) ---
-# Mutates a battle config's ENEMY side only -- the player's own army (and its
-# "Big"/movement-upgraded Frankenstein pieces) is never touched. Not wired
-# into _floor_config()/current_battle() yet (no floor picks one of these on
-# its own) -- this is just the pool and its mechanics, ready for whenever
-# floor selection (random roll vs. fixed per floor) gets figured out. Call
-# manually for now, e.g. RunState.apply_effect(cfg, "twin_crown") right after
-# current_battle()/test_battle() builds cfg and before it's handed to the board.
+# --- Floor effects (Globals.EFFECTS) ---
+const WHEEL_CURSES = 5  # plus every eligible blessing/none slice
+
+# The effect ids on this battle's wheel, shuffled. Anything that would do
+# nothing (or be unfair) against this exact battle is left off.
+func wheel_slices(cfg):
+	var curses = []
+	var out = []
+	for id in Globals.EFFECTS:
+		if not _effect_eligible(id, cfg):
+			continue
+		if Globals.EFFECTS[id]["kind"] == "curse":
+			curses.append(id)
+		else:
+			out.append(id)
+	curses.shuffle()
+	out.append_array(curses.slice(0, WHEEL_CURSES))
+	out.shuffle()
+	return out
+
+
+func _effect_eligible(id, cfg):
+	var E = Globals.Piece_Type_ENUMs
+	var back = cfg["layout"]["white"].get(1, [])
+	var types = []
+	for rank in cfg["layout"]["white"]:
+		for cell in cfg["layout"]["white"][rank]:
+			if cell != null:
+				types.append(cell["piece"] if cell is Dictionary else cell)
+	match id:
+		"cold_comfort":
+			return has_relic("checkmate_insurance")  # a draw already loses the run otherwise
+		"reversed_siege":
+			return E.KING in types and E.ROOK in types  # nothing else castles
+		"clipped_wings":
+			return types.any(func(t): return Globals.simplify_target(t) != t)
+		"mirror_match":
+			return back[3] != null and back[4] != null
+		"chess960":
+			return floor >= 4 and floor < FLOOR_COUNT  # a full back rank would swamp the early armies
+	return true
+
+
+# Mutates a battle config from current_battle()/test_battle(). Returns false if
+# Cursebreaker made it fizzle.
 func apply_effect(cfg, effect_id):
-	if has_relic("cursebreaker") and randf() < 0.5:
+	if Globals.EFFECTS[effect_id]["kind"] == "curse" and has_relic("cursebreaker") and randf() < 0.5:
 		print("[run] Cursebreaker: %s fizzled" % effect_id)
-		return
+		return false
 	match effect_id:
 		"twin_crown":
 			_apply_twin_crown_effect(cfg)
@@ -270,9 +308,49 @@ func apply_effect(cfg, effect_id):
 		"reversed_siege":
 			cfg["disable_white_castling"] = true
 		"mirror_match":
-			cfg["flip_white_king_queen"] = true
+			_apply_mirror_match_effect(cfg)
 		"clipped_wings":
 			_apply_clipped_wings_effect(cfg)
+		"hexed":
+			_apply_hexed_effect(cfg)
+		"tax_collector":
+			cfg["capture_gold_mult"] = 0
+		"gold_rush":
+			cfg["capture_gold_mult"] = 2
+		"sharp_mind":
+			cfg["elo_bonus"] = Globals.EFFECTS["sharp_mind"]["elo"]
+		"no_takebacks":
+			cfg["no_undo"] = true
+	return true
+
+
+# Mirror Match: swap the d1/e1 cells themselves, so materials and modifiers
+# travel with their piece. "origins" tells the board which army slot each one
+# really belongs to, so losing one doesn't cost you the other.
+func _apply_mirror_match_effect(cfg):
+	var row = cfg["layout"]["white"][1]
+	var d = row[3]
+	row[3] = row[4]
+	row[4] = d
+	cfg["origins"] = {"d1": "e1", "e1": "d1"}
+	cfg["disable_white_castling"] = true
+
+
+# Hexed: tags copies of the cells, so the run army never sees the downgrades.
+func _apply_hexed_effect(cfg):
+	var white = cfg["layout"]["white"]
+	var spots = []
+	for rank in white:
+		for f in white[rank].size():
+			var cell = white[rank][f]
+			if cell != null and not Globals.is_royal(cell["piece"] if cell is Dictionary else cell):
+				spots.append([rank, f])
+	spots.shuffle()
+	for spot in spots.slice(0, Globals.EFFECTS["hexed"]["count"]):
+		var cell = white[spot[0]][spot[1]]
+		var copy = cell.duplicate(true) if cell is Dictionary else {"piece": cell}
+		copy["modifiers"] = copy.get("modifiers", []) + [Globals.HEXES.pick_random()]
+		white[spot[0]][spot[1]] = copy
 
 
 # Twin Crown: finds the enemy's actual Queen/King files on whichever rank this

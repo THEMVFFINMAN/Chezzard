@@ -243,6 +243,21 @@ func _render_queue_builder() -> void:
 				RunState.relics.erase(id))
 		list.add_child(cb)
 
+	# Force one of Chezzard's wheel effects onto the test battle.
+	var effect_row = HBoxContainer.new()
+	offers_box.add_child(effect_row)
+	_text(effect_row, "Curse for the test battle:", 16)
+	var pick = OptionButton.new()
+	pick.add_item("None")
+	pick.set_item_metadata(0, "")
+	for id in Globals.EFFECTS:
+		pick.add_item(Globals.EFFECTS[id]["name"])
+		pick.set_item_metadata(pick.item_count - 1, id)
+		if id == RunState.test_effect:
+			pick.select(pick.item_count - 1)
+	pick.item_selected.connect(func(i): RunState.test_effect = pick.get_item_metadata(i))
+	effect_row.add_child(pick)
+
 	var start_btn = Button.new()
 	start_btn.text = "Start Testing"
 	start_btn.pressed.connect(_on_start_testing_pressed)
@@ -648,8 +663,7 @@ func _card_is_offerable(card) -> bool:
 func _roll_relic() -> Variant:
 	var available = []
 	for id in Globals.RELICS:
-		# Cursebreaker does nothing until floors actually roll curses.
-		if not RunState.has_relic(id) and id != "cursebreaker":
+		if not RunState.has_relic(id):
 			available.append(id)
 	return null if available.is_empty() else available.pick_random()
 

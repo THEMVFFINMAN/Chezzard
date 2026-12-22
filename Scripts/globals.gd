@@ -508,7 +508,7 @@ const RELICS = {
 	"field_medic":         {"name": "Field Medic",          "desc": "After each win, one lost piece slot comes back as a Short Pawn", "cost": 65},
 	# board.opening_book_moves, via RunState._apply_relic_battle_effects().
 	"opening_book":        {"name": "Opening Book",         "desc": "You make 2 moves before the enemy's first turn", "cost": 75},
-	# Read in RunState.apply_effect() -- only matters once floors roll effects.
+	# Read in RunState.apply_effect().
 	"cursebreaker":        {"name": "Cursebreaker",         "desc": "Each floor curse has a 50% chance to fizzle", "cost": 60},
 	# board._award_capture(); the count is per battle (board._gravedigger_count).
 	"gravedigger":         {"name": "Gravedigger",          "desc": "Each capture pays +1 more gold than the last (resets each floor)", "cost": 55},
@@ -517,34 +517,32 @@ const RELICS = {
 }
 
 
-# --- Opponent effects ---
-# A per-floor hazard the ENEMY brings to a battle -- the negative-space
-# counterpart to a relic (which is always something the PLAYER owns). Not
-# purchased; a floor just has one (RunState._floor_config() picks from/assigns
-# this pool). Applied in RunState.apply_effect(cfg, id), which mutates a
-# battle config before it's handed to the board -- some hit the enemy's own
-# layout/flags (Twin Crown, Fischer's Gambit), others hit the player's
-# instead (Reversed Siege, Mirror Match, Clipped Wings); either way the
-# OTHER side's layout is left completely alone. Chess960 already proved this
-# kind of one-sided mutation is safe: VariantBuilder/board.gd's castling-file
-# tracking are both per-side independent, so a hazard touching only one
-# side's board coexists cleanly with whatever the other side's current army
-# looks like (including the player's "Big"/movement-upgraded Frankenstein
-# pieces).
+# --- Floor effects (Chezzard's wheel) ---
+# One is rolled before every run battle after the first floor (curse_wheel.gd)
+# and lasts that battle only. RunState.wheel_slices() picks which are on the
+# wheel, RunState.apply_effect() mutates the battle config. "kind" is curse,
+# blessing or none (sets the colour, and Cursebreaker only fizzles curses).
 const EFFECTS = {
-	"twin_crown":    {"name": "Twin Crown", "desc": "The enemy fields a second King, the other side of their Queen -- you must checkmate both."},
-	"chess960":      {"name": "Fischer's Gambit", "desc": "The enemy's back rank is shuffled, Chess960-style -- no familiar castling setup to read."},
-	"cold_comfort":  {"name": "Cold Comfort", "desc": "If this battle ends in a draw, the enemy wins it instead of you."},
-	"hollow_crown":  {"name": "Curse of the Hollow Crown", "desc": "Each cycle targets one of your pieces -- move it before the 3rd turn, or it shatters for good."},
-	"reversed_siege":{"name": "Reversed Siege", "desc": "You can never castle this battle."},
-	"mirror_match":  {"name": "Mirror Match", "desc": "Your own King/Queen-file pieces start swapped."},
-	# "A negative" piece-wide curse: every compound ("multi") piece in your
-	# army is stripped down to the single movement type it relies on most --
-	# Globals.simplify_target() (same highest-value / random-tie-break rule as
-	# the zombie demotion ladder: an Archbishop's Bishop/Knight tie at value 3
-	# picks randomly between them, same as a zombied Archbishop would).
-	"clipped_wings": {"name": "Clipped Wings", "desc": "Every compound piece in your army (Queen, Archbishop, Amazon, ...) is stripped to its single strongest movement type for this battle."},
+	"chess960":      {"kind": "curse", "name": "Fischer's Gambit", "desc": "The enemy's back rank is shuffled, Chess960-style."},
+	"cold_comfort":  {"kind": "curse", "name": "Cold Comfort", "desc": "Draws count as a loss, even with Checkmate Insurance."},
+	"hollow_crown":  {"kind": "curse", "name": "Hollow Crown", "desc": "Every 3 turns one of your movable pieces is marked. Move it in time, or it shatters for good."},
+	"reversed_siege":{"kind": "curse", "name": "Reversed Siege", "desc": "You can't castle this battle."},
+	"mirror_match":  {"kind": "curse", "name": "Mirror Match", "desc": "Your king and queen start swapped, and you can't castle."},
+	# Globals.simplify_target(): same highest-value / random-tie-break rule as
+	# the zombie demotion ladder.
+	"clipped_wings": {"kind": "curse", "name": "Clipped Wings", "desc": "Your compound pieces (Queen, Archbishop, Amazon...) are stripped to their single strongest movement for this battle."},
+	"hexed":         {"kind": "curse", "name": "Hexed", "desc": "Two of your pieces get a random downgrade for this battle.", "count": 2},
+	"tax_collector": {"kind": "curse", "name": "Tax Collector", "desc": "Your captures pay no gold this battle."},
+	"sharp_mind":    {"kind": "curse", "name": "Sharp Mind", "desc": "The computer plays 200 Elo stronger.", "elo": 200},
+	"no_takebacks":  {"kind": "curse", "name": "No Takebacks", "desc": "You can't undo this battle."},
+	# Both enemy kings must be kept safe, so trapping either one wins.
+	"twin_crown":    {"kind": "blessing", "name": "Twin Crown", "desc": "The enemy has two kings, and checkmating either one wins."},
+	"gold_rush":     {"kind": "blessing", "name": "Gold Rush", "desc": "Your captures pay double gold this battle."},
+	"mercy":         {"kind": "none", "name": "Mercy", "desc": "Nothing happens. A normal battle."},
 }
+
+# What Hexed can put on a piece: downgrades that hurt without removing it.
+const HEXES = ["racist", "time1", "slippery", "slow_starter", "metronome", "chained", "pacifist", "rusted"]
 
 
 # --- AI difficulty (Elo) tiers ---

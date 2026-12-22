@@ -490,6 +490,8 @@ static func apply_config(board, m):
 	board.brittle_curse = m.get("brittle_curse", false)
 	board.petrified_mode = m.get("petrified_mode", false)
 	board.necromancer = m.get("necromancer", false)
+	board.capture_gold_mult = m.get("capture_gold_mult", 1)
+	board.origin_overrides = m.get("origins", {})
 	board.opening_book_moves = m.get("opening_book", 0)
 	if m.has("disable_white_castling"): board.disable_white_castling = m["disable_white_castling"]
 	if m.has("disable_black_castling"): board.disable_black_castling = m["disable_black_castling"]

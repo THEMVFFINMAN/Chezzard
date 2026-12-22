@@ -5,6 +5,7 @@ extends Node
 # stockfish.exe subprocess on desktop while the extension isn't built yet.
 
 const MODE_SELECT_SCENE = preload("res://Scenes/mode_select.tscn")
+const CurseWheel = preload("res://Scripts/curse_wheel.gd")
 const GAME_OVER_SCENE = preload("res://Scenes/game_over.tscn")
 
 var engine: EngineBridge
@@ -80,6 +81,7 @@ func _exit_tree():
 
 
 var _gold_label: Label = null
+var _elo_bonus := 0  # floor effect (Sharp Mind), added to this battle's target
 
 # Floating "Floor X/10 — Gold: N" counter, shown only during a run.
 func _setup_gold_hud():
@@ -180,6 +182,14 @@ func _on_mode_chosen(vs_computer, mode_id, popup):
 # floor's themed enemy (dwarf army, Hamlet King's short pieces, etc.).
 func _start_run_battle():
 	var m = RunState.test_battle() if RunState.test_mode else RunState.current_battle()
+	if RunState.test_mode:
+		if RunState.test_effect != "":
+			_apply_floor_effect(m, RunState.test_effect)
+	elif RunState.floor > 1:  # the first floor is always a plain battle
+		var wheel = CurseWheel.new()
+		wheel.slices = RunState.wheel_slices(m)
+		add_child(wheel)
+		_apply_floor_effect(m, await wheel.finished)
 	current_variant = GameModes.apply_config(board, m)
 	# Debug: test_hotseat (set by the shop's "Test vs Human" button) plays
 	# this one battle human-vs-human instead of vs the AI, so an upgraded
@@ -187,6 +197,24 @@ func _start_run_battle():
 	var vs_computer = not RunState.test_hotseat
 	RunState.test_hotseat = false
 	_configure_and_start(m, vs_computer)
+
+
+# Apply a rolled effect and keep it on screen for the whole battle.
+func _apply_floor_effect(m, id):
+	var e = Globals.EFFECTS[id]
+	var landed = RunState.apply_effect(m, id)
+	if e["kind"] == "none":
+		return
+	var layer = CanvasLayer.new()
+	add_child(layer)
+	var label = Label.new()
+	label.text = "%s\n%s" % [e["name"], e["desc"] if landed else "Fizzled! (Cursebreaker)"]
+	label.position = Vector2(16, 160)
+	label.custom_minimum_size = Vector2(230, 0)
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.add_theme_font_size_override("font_size", 15)
+	label.add_theme_color_override("font_color", CurseWheel.KIND_COLORS[e["kind"]][0].lightened(0.5))
+	layer.add_child(label)
 
 
 # Build and launch a battle from a mode/battle config dict.
@@ -202,6 +230,9 @@ func _configure_and_start(m, vs_computer):
 	board.undo_charges_remaining = 1
 	if RunState.in_run and RunState.has_relic("mulligan"):
 		board.undo_charges_remaining += 1
+	if m.get("no_undo", false):
+		board.undo_charges_remaining = 0
+	_elo_bonus = m.get("elo_bonus", 0)
 	# Resolve the starting placements first, so the roster can be derived from them.
 	var pl
 	if m.has("placements"):
@@ -302,7 +333,7 @@ func _init_engine():
 	# plus a fresh +/-100 roll every floor; elo_to_uci_elo() clamps to what
 	# the engine will actually accept, 500-2850).
 	if RunState.in_run:
-		var target_elo = RunState.floor_elo(RunState.floor)
+		var target_elo = RunState.floor_elo(RunState.floor) + _elo_bonus
 		if RunState.has_relic("sleeping_draught"):
 			target_elo -= 100
 		var uci_elo = RunState.elo_to_uci_elo(target_elo)

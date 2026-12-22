@@ -137,6 +137,8 @@ var _mate_by_pawn := false           # Executioner relic: the winning mate was a
 @export var test_materials := {}
 # Per-game { square -> [modifier names] }, set from the mode's placements.
 var test_modifiers := {}
+var capture_gold_mult := 1       # floor effects: Tax Collector 0, Gold Rush 2
+var origin_overrides := {}       # start square -> real army slot, when they differ (Mirror Match)
 
 # 3-check tracking (used only when three_check is on)
 signal three_check_won(white_won)
@@ -185,6 +187,7 @@ var king_race := false
 @export var brittle_curse := false
 var _brittle_target = null
 var _brittle_tick := 0
+var _brittle_pick_pending := false  # a new target is due once this turn's legal moves are in
 
 func _enter_tree():
 	# Registered early (before children are ready) so nested nodes can find the
@@ -356,6 +359,12 @@ func on_perft_done(engine_moves, no_engine_moves):
 	add_legal_moves_to_pieces(engine_moves)
 	add_wall_piece_moves()
 	apply_modifier_filters()
+	if _brittle_pick_pending and white_to_move == player_white:
+		_brittle_pick_pending = false
+		_brittle_target = _pick_brittle_target()
+		if _brittle_target != null:
+			_brittle_target.brittle_stage = 1
+			_brittle_target.queue_redraw()
 	if no_engine_moves:
 		check_game_over(in_check)
 
@@ -660,6 +669,10 @@ func _apply_test_materials():
 		if p:
 			p.apply_modifiers(test_modifiers[sq])
 			_init_modifier_state(p)
+	for sq in origin_overrides:
+		var p = get_piece(sq)
+		if p:
+			p.origin = origin_overrides[sq]
 
 # One-time setup for modifiers that establish starting state at battle setup,
 # rather than re-arming on some later event the way time1/time2's cooldown
@@ -1005,6 +1018,7 @@ func _award_capture(capturer, captured):
 			flash_message("Gambler: triple!")
 	if capturer.has_modifier("cursed_gold"):
 		amount = 0  # Cursed Gold: nothing at all, bonuses included
+	amount *= capture_gold_mult
 	if amount > 0:
 		RunState.add_gold(amount, "capture")
 	var break_chance = eff.get("break_chance", 0.0)
@@ -1215,10 +1229,7 @@ func _brittle_tick_curse():
 		_brittle_target = null  # died some other way (e.g. a normal capture)
 	match _brittle_tick:
 		0:
-			_brittle_target = _pick_brittle_target()
-			if _brittle_target != null:
-				_brittle_target.brittle_stage = 1
-				_brittle_target.queue_redraw()
+			_brittle_pick_pending = true  # on_perft_done() marks it: only a piece that can move
 		1:
 			if _brittle_target != null:
 				_brittle_target.brittle_stage = 2
@@ -1234,8 +1245,8 @@ func _pick_brittle_target():
 	for p in get_tree().get_nodes_in_group(grp):
 		if p.dead:
 			continue
-		if p.piece_type == Globals.Piece_Type_ENUMs.KING or p.piece_type == Globals.Piece_Type_ENUMs.PRINCE:
-			continue
+		if Globals.is_royal(p.piece_type) or p.legal_moves.is_empty():
+			continue  # never the king, and never a piece you couldn't save
 		candidates.append(p)
 	if candidates.is_empty():
 		return null
@@ -1250,6 +1261,8 @@ func _shatter_brittle_target():
 	if p.white == player_white:
 		RunState.lose_piece(p.origin)  # permanently gone for the rest of the run, same as a blood death
 	p.delete_self()
+	captured_pieces.erase(p)  # not a capture -- undo pops that list to revive captures
+	flash_message("Your %s shattered!" % Globals.give_piece_name_from_piece_type(p.piece_type).capitalize())
 
 # Head of Snake: the mated royal disappears and royalty passes to the next piece,
 # scanning the mated side's back rank forward. False if no piece is left to crown.
