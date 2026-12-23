@@ -228,6 +228,17 @@ func _add_battle_note(title, desc, color):
 	label.add_theme_font_size_override("font_size", 15)
 	label.add_theme_color_override("font_color", color)
 	_battle_notes.add_child(label)
+	return label
+
+
+var _spell_label: Label = null
+
+# The spell Chezzard just cast, until he moves again.
+func show_spell(text):
+	if _spell_label == null:
+		_spell_label = _add_battle_note("", "", Color(0.85, 0.6, 1.0))
+		_spell_label.add_theme_font_size_override("font_size", 20)
+	_spell_label.text = text
 
 
 # Build and launch a battle from a mode/battle config dict.
@@ -257,7 +268,10 @@ func _configure_and_start(m, vs_computer):
 	if m.get("generated", false):
 		# Build a fresh variants.ini from the roster (explicit, else just the pieces
 		# in play + promotion targets). Its letter map is shared with parsing.
-		var roster = m.get("roster", VariantBuilder.roster_for_placements(pl))
+		var roster = m.get("roster", VariantBuilder.roster_for_placements(pl)).duplicate()
+		for e in m.get("extra_roster", []):  # pieces that can turn up mid-battle
+			if e not in roster:
+				roster.append(e)
 		var build = VariantBuilder.build(roster, board.length, "generated", m.get("rules", []), m.get("royal_count", 1), board.width)
 		_variant_path_override = VariantBuilder.write_variant_file(build["text"])
 		current_variant = build["variant"]

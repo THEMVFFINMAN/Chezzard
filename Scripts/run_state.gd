@@ -260,12 +260,11 @@ func enemy_battle(id):
 		"bomber":
 			_match_bomber_royals(cfg)
 		"chezzard":
-			# Placeholder army until he gets rules of his own.
-			cfg["layout"]["black"] = {
-				8: [E.ROOK, E.KNIGHT, E.ARCHBISHOP, E.QUEEN, E.KING, E.ARCHBISHOP, E.KNIGHT, E.ROOK],
-				7: E.PAWN,
-			}
-			cfg["draws_favor_black"] = true
+			# A plain army that won't stay plain: see Globals.SPELLS. No castling,
+			# since his rooks may not be rooks any more.
+			cfg["spells"] = true
+			cfg["disable_black_castling"] = true
+			cfg["extra_roster"] = Globals.SPELL_PIECES + [E.PAWN]
 	return cfg
 
 

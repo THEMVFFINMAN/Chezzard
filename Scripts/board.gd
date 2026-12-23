@@ -123,6 +123,9 @@ var _exploding = null
 var black_hand := []
 var _hand_label: Label = null
 
+# Chezzard: after each of his moves he casts one of Globals.SPELLS on his own side.
+@export var spells := false
+
 # Relic / modifier battle state (see Globals.RELICS / Globals.MODIFIERS).
 @export var opening_book_moves := 0  # Opening Book relic: bonus moves before the enemy's first turn
 var _bonus_turn_pending := false     # between the two halves of an Opening Book turn
@@ -362,6 +365,8 @@ func on_perft_done(engine_moves, no_engine_moves):
 			_brittle_target.brittle_stage = 1
 			_brittle_target.queue_redraw()
 	if no_engine_moves:
+		if not in_check and not _side_to_move_has_move() and _cancel_spell():
+			return
 		check_game_over(in_check)
 
 # Herald: the player's piece that just moved is itself giving check.
@@ -1256,8 +1261,8 @@ func _shatter_brittle_target():
 	captured_pieces.erase(p)  # not a capture -- undo pops that list to revive captures
 	flash_message("Your %s shattered!" % Globals.give_piece_name_from_piece_type(p.piece_type).capitalize())
 
-# Head of Snake: the mated royal disappears and royalty passes to the next piece,
-# scanning the mated side's back rank forward. False if no piece is left to crown.
+# Head of Snake: the mated royal disappears and royalty passes to the next
+# non-pawn piece, scanning the mated side's back rank forward. False if there is none.
 func _crown_next_royal():
 	var white = white_to_move  # the checkmated side (to move, no legal moves)
 	var next = _next_crownable(white)
@@ -1346,7 +1351,7 @@ func _next_crownable(white):
 		for f in range(width):
 			var p = get_piece(str(possible_letters[f]) + str(r))
 			if p != null and not p.dead and p.white == white \
-					and not Globals.is_royal(p.piece_type) and not _is_wall_piece(p):
+					and not Globals.is_royal(p.piece_type) and not Globals.is_pawn_type(p.piece_type) and not _is_wall_piece(p):
 				return p
 	return null
 
@@ -1618,7 +1623,8 @@ func move(previous_chess_position, chess_position):
 	# (the recompute could desync the position and show impossible moves).
 	var legal_snapshot = {}
 	for snap_piece in get_tree().get_nodes_in_group("pieces"):
-		legal_snapshot[snap_piece.chess_position] = snap_piece.legal_moves.duplicate()
+		if not snap_piece.dead:  # a captured piece keeps its old square
+			legal_snapshot[snap_piece.chess_position] = snap_piece.legal_moves.duplicate()
 	
 	var piece_to_move
 	if held_piece != null:
@@ -1978,6 +1984,8 @@ func _finish_move(prev, cur):
 # engine -- so walls toggled here are what the engine sees.
 func _on_turn_passed():
 	var player_group = "white_pieces" if player_white else "black_pieces"
+	if spells and white_to_move == player_white:
+		_cast_spell()  # first, so everything below sees the changed board
 	if white_to_move == player_white:
 		# Your turn starts: last enemy turn's Sanctuary wears off, and every
 		# Wimp checks whether it's (still) under attack.
@@ -2012,6 +2020,154 @@ func _on_turn_passed():
 			p.sanctuary_used = true
 			p.queue_redraw()
 			flash_message("Sanctuary! Your %s can't be captured this turn" % Globals.give_piece_name_from_piece_type(p.piece_type).capitalize())
+
+# --- Chezzard's spells ---
+# Cast between his move and yours, so you always answer the board you see. Kept
+# on his move's record, which is how undo/redo take it back and repeat it. A
+# spell never touches his king or the piece he just moved, never gives check, and
+# is never cast while you're in check (it could turn a check into a mate).
+func _cast_spell():
+	_mark_enchanted([])
+	top_level.show_spell("")
+	if not _spell_due() or not moves.back().has("from_position") or _royal_attacked(player_white):
+		return
+	var record = moves.back()
+	for attempt in 30:
+		var spell = _roll_spell(record["piece"])
+		if spell.is_empty():
+			continue
+		_apply_spell(spell)
+		if _royal_attacked(player_white) or _royal_attacked(not player_white):
+			_revert_spell(spell)
+			continue
+		record["spell"] = spell
+		return
+
+# Enough of his moves since the last spell? Read off the move list, so undo needs
+# no counter. A spell held back by a check comes on his next turn instead.
+func _spell_due():
+	var since = 0
+	for i in range(moves.size() - 1, -1, -1):
+		if moves[i].has("spell"):
+			break
+		if moves[i]["piece"].white != player_white:
+			since += 1
+	return since >= Globals.SPELL_EVERY
+
+# One random spell, not applied yet, or {} if it has nothing to work on.
+func _roll_spell(just_moved):
+	var total = 0
+	for id in Globals.SPELLS:
+		total += Globals.SPELLS[id]["weight"]
+	var roll = randi() % total
+	var spell_id = ""
+	for id in Globals.SPELLS:
+		spell_id = id
+		roll -= Globals.SPELLS[id]["weight"]
+		if roll < 0:
+			break
+	var army = get_tree().get_nodes_in_group("black_pieces" if player_white else "white_pieces").filter(func(p): return not p.dead)
+	var targets = army.filter(func(p): return p != just_moved and not Globals.is_royal(p.piece_type) and not _is_wall_piece(p))
+	match spell_id:
+		"summon":
+			var sq = _summon_square()
+			if army.size() >= 16 or sq == "":
+				return {}
+			return {"summon": sq, "text": "Chezzard conjures a Pawn on %s!" % sq}
+		"swap":
+			targets.shuffle()
+			if targets.size() < 2:
+				return {}
+			var a = targets[0]
+			for b in targets.slice(1):
+				if b.piece_type != a.piece_type and _pawn_rank_ok(a.piece_type, b.chess_position) and _pawn_rank_ok(b.piece_type, a.chess_position):
+					return {"swap": [a, b], "text": "Chezzard swaps his %s and %s!" % [_type_name(a.piece_type), _type_name(b.piece_type)]}
+			return {}
+	if targets.is_empty():
+		return {}
+	var piece = targets.pick_random()
+	var gain = Globals.SPELLS[spell_id]["gain"]
+	var value = Globals.piece_value(piece.piece_type)
+	var options = Globals.SPELL_PIECES.filter(func(t):
+		var d = Globals.piece_value(t) - value
+		return t != piece.piece_type and d >= gain[0] and d <= gain[1])
+	if options.is_empty():
+		return {}
+	var to = options.pick_random()
+	var text = "Chezzard turns his %s into %s!" if spell_id != "backfire" else "Backfire! Chezzard's %s shrinks to %s!"
+	return {"change": piece, "from": piece.piece_type, "to": to, "text": text % [_type_name(piece.piece_type), ("an " if _type_name(to)[0] in "AEIOU" else "a ") + _type_name(to)]}
+
+func _type_name(piece_type):
+	return Globals.give_piece_name_from_piece_type(piece_type).replace("short", "short ").capitalize()
+
+# A random empty square on his half of the board, off his back rank.
+func _summon_square():
+	var half = length / 2
+	var ranks = range(half + 1, length) if player_white else range(2, half + 1)
+	var free = []
+	for r in ranks:
+		for f in width:
+			var sq = str(possible_letters[f]) + str(r)
+			if not get_square(sq).has_piece:
+				free.append(sq)
+	return free.pick_random() if not free.is_empty() else ""
+
+func _apply_spell(spell):
+	top_level.show_spell(spell["text"])
+	if spell.has("change"):
+		_set_piece_type(spell["change"], spell["to"])
+		_mark_enchanted([spell["change"]])
+	elif spell.has("swap"):
+		_trade_places(spell["swap"])
+		_mark_enchanted(spell["swap"])
+	else:
+		if spell.has("piece"):  # redo: bring the same piece back
+			spell["piece"].dead = false
+		else:
+			var ch = Globals.get_fen_string_from_enum(Globals.Piece_Type_ENUMs.PAWN, not player_white)
+			spell["piece"] = make_piece_from_string(ch, spell["summon"])
+			spell["piece"].origin = ""
+		spell["piece"].get_node("CollisionShape2D").disabled = true  # his side is frozen on your turn
+		_place(spell["piece"], get_square(spell["summon"]))
+		_mark_enchanted([spell["piece"]])
+
+func _revert_spell(spell):
+	top_level.show_spell("")
+	_mark_enchanted([])
+	if spell.has("change"):
+		_set_piece_type(spell["change"], spell["from"])
+	elif spell.has("swap"):
+		_trade_places(spell["swap"])
+	else:
+		# Hidden, not freed: a redo may still need it. Not a capture, so it
+		# stays out of captured_pieces.
+		get_square(spell["summon"]).has_piece = false
+		spell["piece"].dead = true
+		spell["piece"].global_position = Vector2(-200, -200)
+
+func _trade_places(pair):
+	var a_sq = get_square(pair[0].chess_position)
+	var b_sq = get_square(pair[1].chess_position)
+	_place(pair[0], b_sq)
+	_place(pair[1], a_sq)
+
+# The purple ring: only on what the latest spell touched.
+func _mark_enchanted(pieces):
+	for p in get_tree().get_nodes_in_group("pieces"):
+		if p.enchanted or p in pieces:
+			p.enchanted = p in pieces
+			p.queue_redraw()
+
+# A spell just left you without a legal move: take it back rather than let it
+# end the game as a draw. True if there was one to take back.
+func _cancel_spell():
+	if moves.is_empty() or not moves.back().has("spell"):
+		return false
+	_revert_spell(moves.back()["spell"])
+	moves.back().erase("spell")
+	top_level.send_to_stockfish("position fen " + generate_fen_string())
+	top_level.perft()
+	return true
 
 # Wimp: leaves the battle (not the run). Not added to captured_pieces, so
 # undo's capture-restore stack is untouched -- and, like brittle's shatter,
@@ -2204,7 +2360,8 @@ func drop_piece(piece_char, chess_position):
 	redo_moves.clear()
 	var legal_snapshot = {}
 	for snap_piece in get_tree().get_nodes_in_group("pieces"):
-		legal_snapshot[snap_piece.chess_position] = snap_piece.legal_moves.duplicate()
+		if not snap_piece.dead:  # a captured piece keeps its old square
+			legal_snapshot[snap_piece.chess_position] = snap_piece.legal_moves.duplicate()
 
 	var mover_white = white_to_move
 	var ch = piece_char.replace("+", "")
@@ -2518,6 +2675,8 @@ func redo_individual_move():
 		current_square.has_piece = false
 		redo_piece.global_position = current_square.global_position + current_square.get_node("CollisionShape2D").shape.extents
 		redo_piece.delete_self()
+		if record.has("spell"):
+			_apply_spell(record["spell"])
 		redo_steps_remaining -= 1
 		if redo_steps_remaining > 0 and redo_moves.size() > 0:
 			call_deferred("redo_individual_move")
@@ -2525,6 +2684,8 @@ func redo_individual_move():
 			call_deferred("undo_done")
 		return
 
+	if record.has("spell"):
+		_apply_spell(record["spell"])
 	redo_steps_remaining -= 1
 
 	var tween = get_tree().create_tween()
@@ -2589,6 +2750,8 @@ func undo_individual_move():
 	if record.get("hand_added", []).size() > 0:
 		_update_hand_label()
 
+	if record.has("spell"):
+		_revert_spell(record["spell"])
 	var undo_piece = record["piece"]
 	# Un-making this move means it's this piece's colour's turn again. This was
 	# never tracked at all during undo before -- white_to_move just sat at

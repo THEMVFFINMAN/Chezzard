@@ -55,6 +55,7 @@ var avenge_ready = false       # Avenger: a friendly died, its next move earns a
 var recall_used = false        # Recall: its one jump home this battle is spent
 var sanctuary_used = false     # Sanctuary: its one protected turn this battle is spent
 var sanctuary_active = false   # Sanctuary: uncapturable for the current enemy turn
+var enchanted = false          # Chezzard's latest spell touched this piece
 var wimp_count = 0             # Wimp: consecutive own turns started under attack
 
 func delete_self():
@@ -242,6 +243,8 @@ func _draw():
 		_draw_badge(Vector2(-12, 12), "r")
 	if has_modifier("wimp"):
 		_draw_badge(Vector2(12, 12), "w")
+	if enchanted:
+		draw_arc(Vector2.ZERO, 16.0, 0.0, TAU, 32, Color(0.75, 0.3, 1, 1), 3.0)
 	# Sanctuary active this enemy turn: a cyan ring. Wimp one scare from
 	# fleeing: a pale blue ring.
 	if sanctuary_active:

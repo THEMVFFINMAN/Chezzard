@@ -489,6 +489,7 @@ static func apply_config(board, m):
 	board.brittle_curse = m.get("brittle_curse", false)
 	board.petrified_mode = m.get("petrified_mode", false)
 	board.necromancer = m.get("necromancer", false)
+	board.spells = m.get("spells", false)
 	board.capture_gold_mult = m.get("capture_gold_mult", 1)
 	board.origin_overrides = m.get("origins", {})
 	board.opening_book_moves = m.get("opening_book", 0)

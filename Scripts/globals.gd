@@ -553,11 +553,33 @@ const ENEMIES = {
 	"goblin_horde":  {"mode": "horde",          "name": "Goblin Horde", "desc": "24 pawns and no king. Capture every last one."},
 	"rat_king":      {"mode": "lopsided_kings", "name": "Rat King", "desc": "Three kings. A checkmated king turns to stone, so you have to mate them all."},
 	"medusa":        {"mode": "petrified",      "name": "Medusa", "desc": "Any piece that captures turns to stone. Only kings and pawns are immune."},
-	"hydra":         {"mode": "head_of_snake",  "name": "Hydra", "desc": "Checkmate its king and the next piece takes the crown."},
+	"hydra":         {"mode": "head_of_snake",  "name": "Hydra", "desc": "Checkmate its king and the next piece takes the crown. Pawns can't wear it."},
 	"bomber":        {"mode": "bomber",         "name": "The Bomber", "desc": "Every capture explodes, taking everything next to it except pawns."},
 	"necromancer":   {"mode": "necromancer",    "name": "The Necromancer", "desc": "Whatever he captures, he can drop back on the board as his own."},
-	"chezzard":      {"mode": "standard",       "name": "Chezzard", "desc": "The wizard cheats: a draw counts as his win."},
+	"chezzard":      {"mode": "standard",       "name": "Chezzard", "desc": "He never stops changing his army. After every second move he casts a spell on his own side."},
 }
+
+# --- Chezzard's spells ---
+# One is cast after every SPELL_EVERY-th move he makes (board._cast_spell()),
+# picked by weight.
+# "gain" = how much stronger ([min, max] in piece_value) the new piece is than
+# the old one. All the tuning for the final fight is here.
+const SPELL_EVERY = 2
+const SPELLS = {
+	"upgrade":   {"weight": 25, "gain": [1, 3]},
+	"transmute": {"weight": 30, "gain": [-1, 1]},
+	"swap":      {"weight": 25},
+	"summon":    {"weight": 10},
+	"backfire":  {"weight": 10, "gain": [-5, -2]},
+}
+
+# What his pieces can turn into (anything here needs sprites and a value above).
+const SPELL_PIECES = [
+	Piece_Type_ENUMs.KNIGHT, Piece_Type_ENUMs.BISHOP, Piece_Type_ENUMs.ROOK, Piece_Type_ENUMs.QUEEN,
+	Piece_Type_ENUMs.MULE, Piece_Type_ENUMs.MAN, Piece_Type_ENUMs.CAMEL, Piece_Type_ENUMs.GIRAFFE,
+	Piece_Type_ENUMs.SHORTROOK, Piece_Type_ENUMs.SHORTBISHOP, Piece_Type_ENUMs.PRINCESS, Piece_Type_ENUMs.KNIGHTRIDER,
+	Piece_Type_ENUMs.ARCHBISHOP, Piece_Type_ENUMs.CHANCELLOR, Piece_Type_ENUMs.AMAZON,
+]
 
 
 # What Hexed can put on a piece: downgrades that hurt without removing it.
