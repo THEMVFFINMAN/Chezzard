@@ -1,7 +1,7 @@
 extends CanvasLayer
 
-@onready var undo_button: Button = $HBoxContainer/Undo
-@onready var redo_button: Button = $HBoxContainer/Redo
+@onready var undo_button: Button = $Buttons/Undo
+@onready var redo_button: Button = $Buttons/Redo
 
 var board
 

@@ -310,11 +310,11 @@ const MODIFIERS = {
 	# up in the shop (see CARD_OFFERS) -- an aggressive, opt-in trade-off: all
 	# the reach of its normal movement shape, but it simply can't do anything
 	# with a turn that isn't a capture.
-	"duelist": {"desc": "can only move by capturing", "duelist": true},
+	"duelist": {"desc": "can only move by capturing, but can't be captured the turn after it does", "duelist": true},
 	# Shop-offered, like duelist above. Softer than duelist: only forces the
 	# capture when one's actually on the table (board.gd's apply_modifier_filters
 	# keeps the full normal move list on a turn where nothing's capturable).
-	"berserker": {"desc": "must capture if a capture is available, otherwise moves normally", "berserker": true},
+	"berserker": {"desc": "must capture if it can, but its first capture each battle earns a bonus move", "berserker": true},
 	# --- Upgrades (shop-offered) ---
 	# Uncapturable while standing next to one of its own royals -- reuses the
 	# iron "*" wall-square trick (board._is_wall_piece), so while on duty it
@@ -360,6 +360,18 @@ const MODIFIERS = {
 	# The permanent version: changes RunState.army too, and spends the tag.
 	"true_mimic": {"desc": "permanently becomes the first piece it captures", "mimic": true},
 	# Counted in RunState.apprentice_captures, paid out in RunState.advance().
+	# Defense. "Can't be captured by..." is board._cant_capture(): the engine never hears
+	# about it, it's only told which moves it may pick from (board._ask_allowed()).
+	"thick_skin":   {"desc": "pawns can't capture it"},
+	"buddy_system": {"desc": "can't be captured while next to another of your pieces of the same type"},
+	"stubborn":     {"desc": "can't be captured until it has moved"},
+	"last_words":   {"desc": "whatever captures it is frozen for 2 turns (not kings)", "freeze": 2},
+	"coward":       {"desc": "once per battle, if it's attacked when your turn ends, it runs to the nearest safe square"},
+	"decoy":        {"desc": "once per battle, when your king is in check, it can swap places with him"},
+	# Attack.
+	"bully":        {"desc": "enemy pieces it attacks can't capture (kings still can)"},
+	"trampler":     {"desc": "once per battle, a capture also takes the pawn right behind"},
+	"grudge":       {"desc": "once per battle, it can capture whatever took your last piece, from anywhere (not kings)"},
 	"apprentice": {"desc": "after 3 captures this run it grows to full size for free (after the battle)", "captures": 3},
 	# --- Downgrades (not shop-offered) ---
 	"cursed_gold": {"desc": "earns no gold for captures", "cursed_gold": true},
@@ -376,7 +388,51 @@ const MODIFIERS = {
 
 # Modifiers that can never go on a royal piece -- each one would make a royal
 # respawn, vanish, change sides, or turn into an engine-invisible wall square.
-const NON_ROYAL_MODIFIERS = ["zombie", "phoenix", "bodyguard", "swap", "sanctuary", "traitor", "wimp", "recall", "mimic", "true_mimic"]
+# Every modifier is a trait of one of four kinds. The kind sets its colour everywhere.
+const TRAIT_KINDS = {
+	"money":   ["veteran", "inspire", "giant_slayer", "nest_egg", "pathfinder", "heirloom", "lone_wolf", "gambler", "twin", "headhunter", "herald"],
+	"attack":  ["double", "vampiric", "avenger", "berserker", "duelist", "swap", "recall", "mimic", "true_mimic", "apprentice",
+		"bully", "trampler", "grudge"],
+	"defense": ["phoenix", "zombie", "martyr", "sanctuary", "bodyguard", "thick_skin", "buddy_system", "stubborn", "last_words",
+		"coward", "decoy"],
+}
+const TRAIT_COLORS = {
+	"money": Color(0.98, 0.80, 0.25), "attack": Color(0.95, 0.42, 0.36),
+	"defense": Color(0.45, 0.72, 1.0), "curse": Color(0.72, 0.50, 0.90),
+}
+
+func trait_kind(id):
+	for kind in TRAIT_KINDS:
+		if id in TRAIT_KINDS[kind]:
+			return kind
+	return "curse"
+
+# A piece holds one trait of each kind: one Money, one Attack, one Defense, one Curse.
+func trait_fits(id, mods):
+	return not mods.any(func(m): return trait_kind(m) == trait_kind(id))
+
+const NON_ROYAL_MODIFIERS = ["zombie", "phoenix", "bodyguard", "swap", "sanctuary", "traitor", "wimp", "recall", "mimic", "true_mimic", "duelist",
+	"thick_skin", "buddy_system", "stubborn", "last_words", "coward", "decoy", "grudge"]
+
+# The downgrades a cursed deal can stick on a piece (shop.gd, road_events.gd).
+const CURSES = ["racist", "time1", "time2", "slippery", "petrify", "atomic", "slow_starter", "metronome",
+	"chained", "pacifist", "cursed_gold", "traitor", "wimp", "rusted"]
+
+# Would this curse leave the piece something to do? `upgrade` is what it comes
+# with ("" for none), `piece` what it is afterwards, `mods` what it already has.
+func curse_fits(curse, upgrade, piece, mods):
+	if is_royal(piece) or not trait_fits(curse, mods):
+		return false
+	if curse == "racist" and (is_pawn_type(piece) or piece == Piece_Type_ENUMs.KNIGHT):
+		return false  # every normal move changes colour: it could never move
+	var all = mods + [upgrade]
+	if curse in ["pacifist", "petrify", "atomic"] and ("vampiric" in all or "duelist" in all or "berserker" in all or "true_mimic" in all):
+		return false
+	if curse == "pacifist" and ("trampler" in all or "grudge" in all):
+		return false
+	if curse in ["time1", "time2"] and ("double" in all or "vampiric" in all or "berserker" in all or "avenger" in all):
+		return false  # locked before the bonus move it was sold with
+	return true
 
 # --- Zombie demotion ladder ---
 # What a captured "zombie" piece respawns as (see board.gd's
@@ -468,7 +524,7 @@ func simplify_target(piece_type):
 
 # Flip to true for the full [uci]/[movegen]/[board_dump]/[game_over]/etc. trace
 # that was used to hunt the FEN-corruption bug -- very noisy, off by default.
-var debug_logging = true
+var debug_logging = false
 
 func dprint(msg):
 	if debug_logging:
@@ -512,8 +568,50 @@ const RELICS = {
 	"cursebreaker":        {"name": "Cursebreaker",         "desc": "Each floor curse has a 50% chance to fizzle", "cost": 60},
 	# board._award_capture(); the count is per battle (board._gravedigger_count).
 	"gravedigger":         {"name": "Gravedigger",          "desc": "Each capture pays +1 more gold than the last (resets each floor)", "cost": 55},
+	# Via RunState._apply_relic_battle_effects(): an engine rule, so the AI knows.
+	"pawn_storm":          {"name": "Pawn Storm",           "desc": "Your full Pawns can step two squares from anywhere", "cost": 60},
+	# Read in board.move().
+	"last_stand":          {"name": "Last Stand",           "desc": "With 5 pieces or fewer left, every 3rd turn you get a bonus move", "cost": 80},
+	"stampede":            {"name": "Stampede",             "desc": "Your jumpers (Knight, Camel, Giraffe, Knightrider) can move again after a capture", "cost": 100},
+	# These have to be unlocked first (UNLOCKS).
+	"hydras_blood":        {"name": "Hydra's Blood",        "desc": "The next time you're checkmated, another of your pieces takes the crown instead. Used up when it happens.", "cost": 110},
+	"gunpowder":           {"name": "Gunpowder",            "desc": "The first piece you lose each battle takes its killer with it (kings survive)", "cost": 75},
+	"gorgon_shield":       {"name": "Gorgon Shield",        "desc": "The first enemy piece to capture each battle turns to stone for 3 turns (not pawns or kings)", "cost": 65},
+	"dueling_glove":       {"name": "Dueling Glove",        "desc": "Your first 5 checks each battle pay 6 gold each", "cost": 50},
+	"summit_flag":         {"name": "Summit Flag",          "desc": "+60 gold if you win with your king on the enemy's half of the board", "cost": 45},
+	"hard_lessons":        {"name": "Hard Lessons",         "desc": "+4 gold whenever one of your pieces is captured", "cost": 40},
+	"cracked_mirror":      {"name": "Cracked Mirror",       "desc": "Enemy Queens start as Princesses (a Queen with short legs)", "cost": 90},
+	"giants_belt":         {"name": "Giant's Belt",         "desc": "After each win, one random short piece grows to full size", "cost": 100},
+	"skeleton_key":        {"name": "Skeleton Key",         "desc": "Packs cost half price", "cost": 60},
+	"stone_steps":         {"name": "Stone Steps",          "desc": "Your d2 and e2 pieces are Iron each battle: they can't be captured, and can't capture", "cost": 50},
+	"running_shoes":       {"name": "Running Shoes",        "desc": "+50 gold if you win within 20 moves", "cost": 50},
+	# board._crown_heir()
+	"heir_apparent":       {"name": "Heir Apparent",        "desc": "The first time you lose a Queen each battle, one of your pawns becomes a Princess for the rest of it", "cost": 85},
+	# A button in the shop (shop.gd, RunState.cards_used_floor).
+	"marked_cards":        {"name": "Marked Cards",         "desc": "Once per shop, swap one of your pieces for a random one worth about the same", "cost": 60},
+	# RunState.lose_piece()
+	"finders_fee":         {"name": "Finder's Fee",         "desc": "+30 gold whenever you lose a piece for good", "cost": 55},
 	# board_container._init_engine(), subtracted before the UCI_Elo clamp.
 	"sleeping_draught":    {"name": "Sleeping Draught",     "desc": "The computer plays 100 Elo weaker", "cost": 70},
+	# chezzard_wheel.gd (`mine`), from a button during your turn.
+	"stolen_slice":        {"name": "Stolen Slice",         "desc": "Once per fight, spin Chezzard's wheel against the enemy", "cost": 90},
+	# board._drop_trojans()
+	"trojan_horse":        {"name": "Trojan Horse",         "desc": "The first Knight or Mule you lose each fight leaves two Pawns behind", "cost": 75},
+	# RunState.pressed, set in board._award_win_once().
+	"press_gang":          {"name": "Press Gang",           "desc": "The last piece you capture in a fight you win joins you for the next fight", "cost": 80},
+	# board._add_getaway()
+	"getaway_horse":       {"name": "Getaway Horse",        "desc": "Once per fight, your king can jump like a Knight", "cost": 70},
+	# An engine rule plus board._is_promotion_rank().
+	"short_ladder":        {"name": "Short Ladder",         "desc": "Your pawns promote one row early", "cost": 90},
+	# RunState._bribe()
+	"bribe":               {"name": "Bribe",                "desc": "Each fight, one enemy pawn starts on your side instead", "cost": 75},
+	# board._whoopee()
+	"whoopee_cushion":     {"name": "Whoopee Cushion",      "desc": "The first time they check you each fight, the checking piece is sent back to where it started", "cost": 80},
+	# board._add_trades()
+	"fake_mustache":       {"name": "Fake Mustache",        "desc": "Once per fight, your king can swap places with one of your pieces as a move", "cost": 70},
+	# board._haunt()
+	"haunted_chair":       {"name": "Haunted Chair",        "desc": "The square where you lose your first piece is blocked for the rest of the fight, as soon as it's empty", "cost": 45},
+	"wrong_address":       {"name": "Wrong Address",        "desc": "The enemy's Rooks and Bishops start in each other's places", "cost": 50},
 }
 
 
@@ -546,35 +644,162 @@ const EFFECTS = {
 # entry whose rules and army it brings; RunState.enemy_battle() swaps your run
 # army in and adapts the rules to it. Floor 1 is always the Hamlet King, the
 # last floor is always Chezzard, and the rest are drawn from the others.
-const ENEMIES = {
-	"hamlet_king":   {"mode": "hamlet_king",    "name": "Hamlet King", "desc": "A minor lord with an army as small as yours."},
-	"duelist":       {"mode": "three_check",    "name": "The Duelist", "desc": "Three checks win. That goes for both of you."},
-	"mountain_king": {"mode": "koth",           "name": "Mountain King", "desc": "Whoever walks their king onto one of the four center squares wins."},
-	"goblin_horde":  {"mode": "horde",          "name": "Goblin Horde", "desc": "24 pawns and no king. Capture every last one."},
-	"rat_king":      {"mode": "lopsided_kings", "name": "Rat King", "desc": "Three kings. A checkmated king turns to stone, so you have to mate them all."},
-	"medusa":        {"mode": "petrified",      "name": "Medusa", "desc": "Any piece that captures turns to stone. Only kings and pawns are immune."},
-	"hydra":         {"mode": "head_of_snake",  "name": "Hydra", "desc": "Checkmate its king and the next piece takes the crown. Pawns can't wear it."},
-	"bomber":        {"mode": "bomber",         "name": "The Bomber", "desc": "Every capture explodes, taking everything next to it except pawns."},
-	"necromancer":   {"mode": "necromancer",    "name": "The Necromancer", "desc": "Whatever he captures, he can drop back on the board as his own."},
-	"chezzard":      {"mode": "standard",       "name": "Chezzard", "desc": "He never stops changing his army. After every second move he casts a spell on his own side."},
+# "tier" = danger, 1 to 3: easy ones come first and harder ones pay more (see
+# RunState.roads()).
+# "best_of": 3 = first to win 2 rounds, your army back to full for each one.
+const STONE_LASTS = 3  # Medusa: how many of your turns a petrified piece misses before it wakes up
+const GOBLINS_FLEE_AT = 6  # out of 24: with 3/4 of them dead, the rest run away
+# --- Starting armies, picked before a run (run_setup.gd) ---
+# "layout" is RunState.army. Optional: "gold" and "relics" (how many random ones)
+# to start with, "stone_kings": two royals, and a mated one turns to stone instead
+# of losing the game.
+const ARMIES = {
+	"court": {"name": "The Short Court", "desc": "Everything a real army has, only shorter.", "layout": {
+		1: [Piece_Type_ENUMs.SHORTROOK, Piece_Type_ENUMs.MULE, Piece_Type_ENUMs.SHORTBISHOP, Piece_Type_ENUMs.PRINCESS, Piece_Type_ENUMs.PRINCE, Piece_Type_ENUMs.SHORTBISHOP, Piece_Type_ENUMs.MULE, Piece_Type_ENUMs.SHORTROOK],
+		2: [Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN]}},
+	"cavalry": {"name": "The Cavalry", "desc": "Everything jumps. Nothing slides except the Knightrider.", "layout": {
+		1: [Piece_Type_ENUMs.KNIGHT, Piece_Type_ENUMs.CAMEL, Piece_Type_ENUMs.GIRAFFE, Piece_Type_ENUMs.KNIGHTRIDER, Piece_Type_ENUMs.PRINCE, Piece_Type_ENUMs.MULE, Piece_Type_ENUMs.CAMEL, Piece_Type_ENUMs.KNIGHT],
+		2: [Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN]}},
+	"swarm": {"name": "The Pawn Swarm", "desc": "Sixteen pawns and hardly anyone behind them. Get one across.", "layout": {
+		1: [Piece_Type_ENUMs.SHORTROOK, null, null, Piece_Type_ENUMs.MAN, Piece_Type_ENUMs.PRINCE, null, null, Piece_Type_ENUMs.SHORTROOK],
+		2: [Piece_Type_ENUMs.PAWN, Piece_Type_ENUMs.PAWN, Piece_Type_ENUMs.PAWN, Piece_Type_ENUMs.PAWN, Piece_Type_ENUMs.PAWN, Piece_Type_ENUMs.PAWN, Piece_Type_ENUMs.PAWN, Piece_Type_ENUMs.PAWN],
+		3: [Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN]}},
+	"princes": {"name": "The Two Princes", "desc": "No Princess, two Princes. Checkmate one and he turns to stone: you only lose with the last.", "stone_kings": true, "layout": {
+		1: [Piece_Type_ENUMs.SHORTROOK, Piece_Type_ENUMs.MULE, Piece_Type_ENUMs.SHORTBISHOP, Piece_Type_ENUMs.PRINCE, Piece_Type_ENUMs.PRINCE, Piece_Type_ENUMs.SHORTBISHOP, Piece_Type_ENUMs.MULE, Piece_Type_ENUMs.SHORTROOK],
+		2: [Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN]}},
+	"glass": {"name": "The Glass House", "desc": "Full-size pieces made of glass. They earn 4x gold for captures, and might shatter when they do it.", "layout": {
+		1: [{"piece": Piece_Type_ENUMs.ROOK, "material": "glass"}, {"piece": Piece_Type_ENUMs.KNIGHT, "material": "glass"}, {"piece": Piece_Type_ENUMs.BISHOP, "material": "glass"}, {"piece": Piece_Type_ENUMs.PRINCESS, "material": "glass"}, Piece_Type_ENUMs.PRINCE, {"piece": Piece_Type_ENUMs.BISHOP, "material": "glass"}, {"piece": Piece_Type_ENUMs.KNIGHT, "material": "glass"}, {"piece": Piece_Type_ENUMs.ROOK, "material": "glass"}],
+		2: [Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN]}},
+	"cursed": {"name": "The Cursed Court", "desc": "A real Queen and full-size pieces, and every one of them has something wrong with it.", "layout": {
+		1: [{"piece": Piece_Type_ENUMs.ROOK, "modifiers": ["rusted"]}, {"piece": Piece_Type_ENUMs.KNIGHT, "modifiers": ["time1"]}, {"piece": Piece_Type_ENUMs.BISHOP, "modifiers": ["wimp"]}, {"piece": Piece_Type_ENUMs.QUEEN, "modifiers": ["slow_starter"]}, Piece_Type_ENUMs.PRINCE, {"piece": Piece_Type_ENUMs.BISHOP, "modifiers": ["metronome"]}, {"piece": Piece_Type_ENUMs.KNIGHT, "modifiers": ["cursed_gold"]}, {"piece": Piece_Type_ENUMs.ROOK, "modifiers": ["traitor"]}],
+		2: [Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN]}},
+	"undead": {"name": "The Undead", "desc": "No Princess, but everyone in the back row is a Zombie: captured, they come back as pawns.", "layout": {
+		1: [{"piece": Piece_Type_ENUMs.SHORTROOK, "modifiers": ["zombie"]}, {"piece": Piece_Type_ENUMs.MULE, "modifiers": ["zombie"]}, {"piece": Piece_Type_ENUMs.SHORTBISHOP, "modifiers": ["zombie"]}, {"piece": Piece_Type_ENUMs.MAN, "modifiers": ["zombie"]}, Piece_Type_ENUMs.PRINCE, {"piece": Piece_Type_ENUMs.SHORTBISHOP, "modifiers": ["zombie"]}, {"piece": Piece_Type_ENUMs.MULE, "modifiers": ["zombie"]}, {"piece": Piece_Type_ENUMs.SHORTROOK, "modifiers": ["zombie"]}],
+		2: [Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN]}},
+	"merchant": {"name": "The Merchant's Guard", "desc": "Six pawns and no Mules, but you start with 100 gold and 2 random relics.", "gold": 100, "relics": 2, "layout": {
+		1: [Piece_Type_ENUMs.SHORTROOK, null, Piece_Type_ENUMs.SHORTBISHOP, Piece_Type_ENUMs.PRINCESS, Piece_Type_ENUMs.PRINCE, Piece_Type_ENUMs.SHORTBISHOP, null, Piece_Type_ENUMs.SHORTROOK],
+		2: [null, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, Piece_Type_ENUMs.SHORTPAWN, null]}},
 }
 
-# --- Chezzard's spells ---
-# One is cast after every SPELL_EVERY-th move he makes (board._cast_spell()),
-# picked by weight.
-# "gain" = how much stronger ([min, max] in piece_value) the new piece is than
-# the old one. All the tuning for the final fight is here.
-const SPELL_EVERY = 2
-const SPELLS = {
-	"upgrade":   {"weight": 25, "gain": [1, 3]},
-	"transmute": {"weight": 30, "gain": [-1, 1]},
-	"swap":      {"weight": 25},
-	"summon":    {"weight": 10},
-	"backfire":  {"weight": 10, "gain": [-5, -2]},
+# What has to be done first, for the ARMIES and RELICS that aren't there from the
+# start: Progress.count(section, id) must reach "count".
+const UNLOCKS = {
+	"cavalry":        {"how": "beat the Stable Master", "section": "beaten", "id": "stable_master", "count": 1},
+	"swarm":          {"how": "beat the Goblin Horde", "section": "beaten", "id": "goblin_horde", "count": 1},
+	"princes":        {"how": "beat the Rat King", "section": "beaten", "id": "rat_king", "count": 1},
+	"glass":          {"how": "win a fight without losing a piece", "section": "stats", "id": "flawless", "count": 1},
+	"cursed":         {"how": "take 3 cursed deals", "section": "stats", "id": "deals", "count": 3},
+	"undead":         {"how": "beat the Necromancer", "section": "beaten", "id": "necromancer", "count": 1},
+	"merchant":       {"how": "hold 300 gold at once", "section": "stats", "id": "most_gold", "count": 300},
+	"heir_apparent":  {"how": "beat the Queen Mother", "section": "beaten", "id": "queen_mother", "count": 1},
+	"marked_cards":   {"how": "beat the Gambler", "section": "beaten", "id": "gambler", "count": 1},
+	"finders_fee":    {"how": "beat the Collector", "section": "beaten", "id": "collector", "count": 1},
+	"hydras_blood":   {"how": "beat the Hydra", "section": "beaten", "id": "hydra", "count": 1},
+	"gunpowder":      {"how": "beat the Bomber", "section": "beaten", "id": "bomber", "count": 1},
+	"gorgon_shield":  {"how": "beat Medusa", "section": "beaten", "id": "medusa", "count": 1},
+	"dueling_glove":  {"how": "beat the Duelist", "section": "beaten", "id": "duelist", "count": 1},
+	"summit_flag":    {"how": "beat the Mountain King", "section": "beaten", "id": "mountain_king", "count": 1},
+	"hard_lessons":   {"how": "lose a run", "section": "stats", "id": "losses", "count": 1},
+	"cracked_mirror": {"how": "beat the Doppelganger", "section": "beaten", "id": "doppelganger", "count": 1},
+	"giants_belt":    {"how": "beat the Giants", "section": "beaten", "id": "giants", "count": 1},
+	"skeleton_key":   {"how": "take a cursed deal", "section": "stats", "id": "deals", "count": 1},
+	"stone_steps":    {"how": "lose 3 runs", "section": "stats", "id": "losses", "count": 3},
+	"running_shoes":  {"how": "win a fight within 20 moves", "section": "stats", "id": "fast", "count": 1},
 }
+
+# Trouble levels: each one keeps every rule above it. Beating Chezzard at the
+# highest one you have unlocks the next. Rules live wherever RunState.trouble is read.
+const TROUBLES = [
+	"Winning a fight pays 15 less gold.",
+	"Chezzard spins his wheel before every fight from floor 2 on.",
+	"Every enemy plays 100 Elo stronger.",
+	"One of your pieces starts the run cursed.",
+	"You start each fight with no Undo.",
+	"The roads are more dangerous from floor 3 on.",
+	"Every enemy brings an extra Knight, out in front.",
+	"Chezzard has an Amazon instead of a Queen, and plays another 100 Elo stronger.",
+]
+
+const ENEMIES = {
+	"hamlet_king":   {"tier": 1, "mode": "hamlet_king",    "name": "Hamlet King", "desc": "A minor lord with an army as small as yours."},
+	"duelist":       {"tier": 1, "mode": "three_check",    "name": "The Duelist", "desc": "Three checks win. That goes for both of you."},
+	"mountain_king": {"tier": 1, "mode": "koth",           "name": "Mountain King", "desc": "Whoever walks their king onto one of the four center squares wins."},
+	"goblin_horde":  {"tier": 1, "mode": "horde",          "name": "Goblin Horde", "desc": "24 pawns and no king. Cut them down to 6 and the rest run away."},
+	"rat_king":      {"tier": 2, "mode": "lopsided_kings", "name": "Rat King", "desc": "Three kings. A checkmated king turns to stone, so you have to mate them all."},
+	"medusa":        {"tier": 2, "mode": "petrified",      "name": "Medusa", "desc": "When your pieces capture, they turn to stone for 3 turns. Only your king and pawns are immune."},
+	"hydra":         {"tier": 3, "mode": "head_of_snake",  "name": "Hydra", "desc": "Checkmate its king and the next piece takes the crown. Pawns can't wear it."},
+	"bomber":        {"tier": 1, "mode": "bomber",         "name": "The Bomber", "best_of": 3, "desc": "Best of 3. Every capture explodes, taking everything next to it except pawns."},
+	"necromancer":   {"tier": 3, "mode": "necromancer",    "name": "The Necromancer", "desc": "Whatever he captures, he can drop back on the board as his own."},
+	"stable_master": {"tier": 2, "mode": "standard",       "name": "The Stable Master", "desc": "His whole army jumps. Nothing you hide behind will help."},
+	"giants":        {"tier": 3, "mode": "standard",       "name": "The Giants", "desc": "Three monsters and a king: a Chancellor (Rook + Knight), an Archbishop (Bishop + Knight) and an Amazon (Queen + Knight)."},
+	"doppelganger":  {"tier": 2, "mode": "standard",       "name": "The Doppelganger", "desc": "It brought an exact copy of your army, minus the upgrades."},
+	"queen_mother":  {"tier": 2, "mode": "standard",       "name": "The Queen Mother", "desc": "Three Queens and no king. Everyone else is short. Capture every Queen and she gives up."},
+	"gambler":       {"tier": 2, "mode": "standard",       "name": "The Gambler", "desc": "He swaps every piece on both sides, except kings and pawns, for a random one worth about the same. Yours change back after the fight."},
+	"collector":     {"tier": 3, "mode": "standard",       "name": "The Collector", "desc": "His own army is short, but he brings the pieces you've lost for good on this run.",
+		"hint": "Only turns up once you've lost 5 pieces for good in one run."},
+	"chezzard":      {"tier": 3, "mode": "standard",       "name": "Chezzard", "desc": "He brings relics and upgraded pieces of his own. He keeps spinning his wheel during the fight, and whatever it lands on happens. Any move, he might level up: he gets smarter and spins more often."},
+}
+
+# --- Chezzard's own fight ---
+# Everything odd he does comes off his wheel (chezzard_wheel.gd). He spins it again
+# every few moves he makes, depending on his level. All the tuning is here.
+const WHEEL_EVERY = [4, 3, 3, 2, 2]  # his moves per spin, by level
+# After each of his moves he has a 1 in CHEZZARD_LEVEL_ODDS chance to level up
+# (not while you're in check).
+const CHEZZARD_LEVEL_ODDS = 8
+const CHEZZARD_ELO = [-75, 0, 75, 150, 225]  # by level; its size is the highest level
+const TRICK_LASTS = 3  # turns that clones, blocks and borrowed pieces stay
+# The slices only this wheel has. It also carries the curses from EFFECTS that make
+# sense halfway through a fight. "kind" is only the colour: curse = aimed at you,
+# magic = on his own army.
+const WHEEL_TRICKS = {
+	"shrink":      {"kind": "curse", "name": "Shrink Ray"},
+	"yoink":       {"kind": "curse", "name": "Yoink"},
+	"hocus_pocus": {"kind": "curse", "name": "Hocus Pocus"},
+	"walls":       {"kind": "curse", "name": "Roadblock"},
+	"kaboom":      {"kind": "curse", "name": "Kaboom"},
+	"shuffle":     {"kind": "magic", "name": "Shuffle"},
+	"clone":       {"kind": "magic", "name": "Clone"},
+	"makeover":    {"kind": "magic", "name": "Makeover"},
+	"switcheroo":  {"kind": "magic", "name": "Switcheroo"},
+	"conjure":     {"kind": "magic", "name": "Conjure"},
+	"upgrade":     {"kind": "magic", "name": "Upgrade"},
+	"relic":       {"kind": "magic", "name": "Shiny Relic"},
+	"backfire":    {"kind": "blessing", "name": "Backfire"},
+}
+const WHEEL_CURSES = ["sharp_mind", "hexed", "tax_collector", "no_takebacks", "clipped_wings"]
+
+# What he brings, random every fight. The wheel can give him more of both.
+const CHEZZARD_START_RELICS = 2
+const CHEZZARD_START_UPGRADES = 3
+# The relics from RELICS that he can have, in his words. "start" ones change the
+# setup, so he can't get them mid-fight.
+const CHEZZARD_RELICS = {
+	"hydras_blood":   {"desc": "The first time you checkmate him, another of his pieces takes the crown."},
+	"gunpowder":      {"desc": "The first piece you capture takes its killer with it (your king survives)."},
+	"gorgon_shield":  {"desc": "Your first piece to capture turns to stone for 3 turns (not pawns or kings)."},
+	"last_stand":     {"desc": "With 5 pieces or fewer left, he gets a bonus move every 3rd turn."},
+	"stampede":       {"desc": "His jumpers (Knight, Camel, Giraffe, Knightrider) move again after a capture."},
+	"heir_apparent":  {"desc": "The first time he loses a Queen, one of his pawns becomes a Princess."},
+	"pawn_storm":     {"desc": "His full Pawns can step two squares from anywhere.", "start": true},
+	"cracked_mirror": {"desc": "Your Queens start this fight as Princesses (a Queen with short legs).", "start": true},
+	"siege_breaker":  {"desc": "You can't castle.", "start": true},
+}
+# The MODIFIERS his pieces can have.
+const CHEZZARD_UPGRADES = {
+	"phoenix":   "the first time you capture it, it comes back",
+	"zombie":    "when you capture it, it comes back as something weaker",
+	"martyr":    "if you capture it, your piece dies too",
+	"sanctuary": "the first time you attack it, you can't capture it that turn",
+	"vampiric":  "it moves again after a capture",
+	"avenger":   "after you capture one of his pieces, its next move is followed by a bonus move",
+}
+
+func wheel_slice(id):
+	return EFFECTS[id] if EFFECTS.has(id) else WHEEL_TRICKS[id]
 
 # What his pieces can turn into (anything here needs sprites and a value above).
-const SPELL_PIECES = [
+const WHEEL_PIECES = [
 	Piece_Type_ENUMs.KNIGHT, Piece_Type_ENUMs.BISHOP, Piece_Type_ENUMs.ROOK, Piece_Type_ENUMs.QUEEN,
 	Piece_Type_ENUMs.MULE, Piece_Type_ENUMs.MAN, Piece_Type_ENUMs.CAMEL, Piece_Type_ENUMs.GIRAFFE,
 	Piece_Type_ENUMs.SHORTROOK, Piece_Type_ENUMs.SHORTBISHOP, Piece_Type_ENUMs.PRINCESS, Piece_Type_ENUMs.KNIGHTRIDER,
@@ -730,6 +955,20 @@ const MOVEMENT_UPGRADES = {
 		# Straight replacement, not a subset simplification -- see "knight"'s
 		# PAWN entry above. Full Pawn only.
 		Piece_Type_ENUMs.PAWN: Piece_Type_ENUMs.QUEEN,
+	},
+	# The odd jumpers: straight replacements, not unions.
+	"rider": {
+		Piece_Type_ENUMs.KNIGHT: Piece_Type_ENUMs.KNIGHTRIDER,
+	},
+	"camel": {
+		Piece_Type_ENUMs.KNIGHT: Piece_Type_ENUMs.CAMEL,
+		Piece_Type_ENUMs.MULE: Piece_Type_ENUMs.CAMEL,
+		Piece_Type_ENUMs.PAWN: Piece_Type_ENUMs.CAMEL,
+	},
+	"giraffe": {
+		Piece_Type_ENUMs.KNIGHT: Piece_Type_ENUMs.GIRAFFE,
+		Piece_Type_ENUMs.MULE: Piece_Type_ENUMs.GIRAFFE,
+		Piece_Type_ENUMs.PAWN: Piece_Type_ENUMs.GIRAFFE,
 	},
 }
 

@@ -1,7 +1,7 @@
 extends CanvasLayer
 
 # Chezzard's wheel: pops up before a run battle and spins for one of
-# Globals.EFFECTS. Built entirely in code. Usage:
+# Globals.EFFECTS. In Chezzard's own fight it keeps coming back (chezzard_wheel.gd). Built entirely in code. Usage:
 #   var wheel = CurseWheel.new(); wheel.slices = [...effect ids...]
 #   add_child(wheel); var id = await wheel.finished
 
@@ -10,6 +10,7 @@ signal finished(effect_id)
 const KIND_COLORS = {
 	"curse": [Color(0.55, 0.14, 0.24), Color(0.38, 0.12, 0.36)],
 	"blessing": [Color(0.20, 0.52, 0.30), Color(0.16, 0.44, 0.40)],
+	"magic": [Color(0.36, 0.22, 0.70), Color(0.24, 0.26, 0.62)],
 	"none": [Color(0.35, 0.37, 0.45), Color(0.35, 0.37, 0.45)],
 }
 const INTRO = [
@@ -21,11 +22,17 @@ const INTRO = [
 const OUTRO = {
 	"curse": ["Oh, that's a nasty one. I love it.", "Don't look at me. The wheel did it.", "Hee hee hee!"],
 	"blessing": ["What?! That one's supposed to be glued shut!", "Fine. FINE. Take it."],
+	"magic": ["Abracadabra!", "I meant to do that.", "Ooh, I like this one."],
 	"none": ["Nothing? Who put that on there?!"],
 }
 const SPIN_TIME = 3.2
+const FAST_SPIN_TIME = 1.6
 
 var slices := []
+# Mid-fight: the result is already decided and applied. It spins by itself, faster.
+var fixed := ""
+var fixed_text := ""
+var lines := []  # what he says instead of the usual
 var _result := ""
 var _wheel: Control
 var _speech: Label
@@ -37,7 +44,7 @@ var _button: Button
 func _ready() -> void:
 	layer = 20
 	var shade = ColorRect.new()
-	shade.color = Color(0.04, 0.03, 0.08, 0.92)
+	shade.color = Color(0.04, 0.03, 0.08, 0.92 if fixed == "" else 1.0)  # mid-fight, the board would give it away
 	shade.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(shade)  # also blocks clicks to whatever is underneath
 
@@ -70,7 +77,7 @@ func _ready() -> void:
 	portrait.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	portrait.draw.connect(_draw_chezzard.bind(portrait))
 	col.add_child(portrait)
-	_speech = _label(col, "\"%s\"" % INTRO.pick_random(), 18)
+	_speech = _label(col, "\"%s\"" % (INTRO if lines.is_empty() else lines).pick_random(), 18)
 	_title = _label(col, "", 26)
 	_desc = _label(col, "", 17)
 	_desc.custom_minimum_size = Vector2(400, 76)
@@ -79,6 +86,9 @@ func _ready() -> void:
 	_button.custom_minimum_size = Vector2(0, 48)
 	_button.pressed.connect(_spin)
 	col.add_child(_button)
+	if fixed != "":
+		_button.text = "..."
+		_spin()
 
 
 func _label(parent: Node, text: String, font_size: int) -> Label:
@@ -93,10 +103,10 @@ func _label(parent: Node, text: String, font_size: int) -> Label:
 # Every slice is the same size and equally likely, so the wheel shows the real odds.
 func _spin() -> void:
 	_button.disabled = true
-	var i = randi() % slices.size()
+	var i = slices.find(fixed) if fixed != "" else randi() % slices.size()
 	_result = slices[i]
 	var tween = create_tween()
-	tween.tween_property(_wheel, "rotation", _landing_rotation(i, randf_range(0.15, 0.85)), SPIN_TIME) \
+	tween.tween_property(_wheel, "rotation", _landing_rotation(i, randf_range(0.15, 0.85)), SPIN_TIME if fixed == "" else FAST_SPIN_TIME) \
 		.set_trans(Tween.TRANS_QUART).set_ease(Tween.EASE_OUT)
 	tween.tween_callback(_show_result)
 
@@ -108,14 +118,15 @@ func _landing_rotation(i: int, along: float) -> float:
 
 
 func _show_result() -> void:
-	var e = Globals.EFFECTS[_result]
-	_speech.text = "\"%s\"" % OUTRO[e["kind"]].pick_random()
+	var e = Globals.wheel_slice(_result)
+	_speech.text = "\"%s\"" % (OUTRO[e["kind"]] if lines.is_empty() else lines).pick_random()
 	_title.text = e["name"]
 	_title.add_theme_color_override("font_color", KIND_COLORS[e["kind"]][0].lightened(0.45))
-	_desc.text = e["desc"]
-	_button.text = "Fight"
+	_desc.text = e["desc"] if fixed == "" else fixed_text
+	_button.text = "Fight" if fixed == "" else "Back to the fight"
 	_button.disabled = false
-	_button.pressed.disconnect(_spin)
+	if _button.pressed.is_connected(_spin):
+		_button.pressed.disconnect(_spin)
 	_button.pressed.connect(func():
 		finished.emit(_result)
 		queue_free())
@@ -125,7 +136,7 @@ func _draw_wheel() -> void:
 	var step = TAU / slices.size()
 	var font = ThemeDB.fallback_font
 	for i in slices.size():
-		var e = Globals.EFFECTS[slices[i]]
+		var e = Globals.wheel_slice(slices[i])
 		var pts = PackedVector2Array([Vector2.ZERO])
 		for k in 17:
 			pts.append(Vector2.from_angle((i + k / 16.0) * step) * 210.0)
@@ -133,7 +144,7 @@ func _draw_wheel() -> void:
 		_wheel.draw_line(Vector2.ZERO, pts[1], Color(0, 0, 0, 0.6), 2.0)
 	for i in slices.size():
 		_wheel.draw_set_transform(Vector2.ZERO, (i + 0.5) * step)
-		_wheel.draw_string(font, Vector2(46, 5), Globals.EFFECTS[slices[i]]["name"], HORIZONTAL_ALIGNMENT_RIGHT, 154, 15)
+		_wheel.draw_string(font, Vector2(46, 5), Globals.wheel_slice(slices[i])["name"], HORIZONTAL_ALIGNMENT_RIGHT, 154, 15)
 	_wheel.draw_set_transform(Vector2.ZERO)
 	_wheel.draw_arc(Vector2.ZERO, 210.0, 0.0, TAU, 96, Color(1, 0.85, 0.2), 6.0)
 	_wheel.draw_circle(Vector2.ZERO, 26.0, Color(1, 0.85, 0.2))

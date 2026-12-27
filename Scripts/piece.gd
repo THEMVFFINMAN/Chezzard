@@ -18,8 +18,6 @@ var activated = false
 
 var board
 
-var dead_position = null
-
 var dead = false
 
 var promotion_piece = ""
@@ -55,11 +53,21 @@ var avenge_ready = false       # Avenger: a friendly died, its next move earns a
 var recall_used = false        # Recall: its one jump home this battle is spent
 var sanctuary_used = false     # Sanctuary: its one protected turn this battle is spent
 var sanctuary_active = false   # Sanctuary: uncapturable for the current enemy turn
-var enchanted = false          # Chezzard's latest spell touched this piece
+var enchanted = false          # Chezzard's latest spin touched this piece
+var stone_left = 0             # Medusa: turn changes until this statue wakes up (0 = not one that will)
+var stone_of = 0               # ...and the piece type it goes back to
+var trick_left = 0             # Chezzard's wheel: turns until this clone/block goes, or this borrowed piece returns
+var trick = {}                 # ...and what a borrowed piece gets back then (chezzard_wheel.gd)
+var frenzy_used = false        # Berserker: its one bonus move this battle is spent
+var just_captured = false      # Duelist: captured on the turn being played
+var moved = false              # Stubborn: has it left its starting square yet
+var coward_used = false        # Coward, Decoy, Trampler, Grudge: once per battle each
+var decoy_used = false
+var trample_used = false
+var grudge_used = false
 var wimp_count = 0             # Wimp: consecutive own turns started under attack
 
 func delete_self():
-	dead_position = global_position
 	dead = true
 	global_position= Vector2(-200, -200)
 	if self not in get_parent().captured_pieces:
@@ -133,116 +141,38 @@ func _draw():
 	# piece just by looking at the board. Placeholder until there's real art.
 	if Globals.PIECE_REGISTRY.get(piece_type, {}).get("royal", false):
 		draw_arc(Vector2.ZERO, 17.0, 0.0, TAU, 32, Color(1, 0.85, 0.2, 0.9), 2.5)
-	# Cooldown badge: black number in a white circle with a black outline. Top-left
-	# for jumpers, top-right otherwise.
-	var turns = _cooldown_turns()
-	if turns > 0:
-		var c = Vector2(-12, -12) if _is_jumper() else Vector2(12, -12)
-		_draw_badge(c, str(turns))
-	# Double: a "2" badge on the top-left (same style as the cooldown badge).
-	if has_modifier("double"):
-		_draw_badge(Vector2(-12, -12), "2")
+	# Turns left, top left: a locked piece, a statue, or something Chezzard's wheel did.
+	var left = trick_left
+	if stone_left > 0:
+		left = int((stone_left + 1) / 2)
+	elif _cooldown_turns() > 0:
+		left = _cooldown_turns()
+	if left > 0:
+		_draw_badge(Vector2(-12, -12), str(left))
+	# Traits: good ones down the right side, curses along the left, in their kind's
+	# colour. Placeholder letters until there's art.
+	var good = 0
+	var bad = 0
+	for id in piece_modifiers:
+		var letter = _badge_text(id)
+		if letter == "":
+			continue
+		var kind = Globals.trait_kind(id)
+		var spot
+		if kind == "curse":
+			spot = CURSE_SPOTS[mini(bad, CURSE_SPOTS.size() - 1)]
+			bad += 1
+		else:
+			spot = TRAIT_SPOTS[mini(good, TRAIT_SPOTS.size() - 1)]
+			good += 1
+		_draw_badge(spot, letter, Globals.TRAIT_COLORS[kind])
 	# Racist: two bars under the piece, in the colour it can move on.
 	if has_modifier("racist"):
 		var bar = Color(0.95, 0.95, 0.95) if _racist_light() else Color(0.12, 0.12, 0.12)
-		draw_rect(Rect2(-14, 13, 28, 2), bar)
-		draw_rect(Rect2(-14, 16, 28, 2), bar)
-	# Petrify: a "P" badge -- turns into a wall the instant it captures.
-	# Placeholder until there's real icon art.
-	if has_modifier("petrify"):
-		_draw_badge(Vector2(12, -12), "P")
-	# Atomic: an "A" badge -- capturing blows up itself + adjacent non-pawns.
-	# Placeholder until there's real icon art.
-	if has_modifier("atomic"):
-		_draw_badge(Vector2(12, -12), "A")
-	# Zombie: a "Z" badge -- demotes one rung down the ladder instead of
-	# dying, if captured while not currently a pawn. Placeholder until
-	# there's real icon art.
-	if has_modifier("zombie"):
-		_draw_badge(Vector2(12, -12), "Z")
-	# Slippery: an "S" badge. Has no legal moves of its own; click it to offer
-	# spending the whole turn uprighting it instead (board.prompt_slippery_correction).
-	# Placeholder until there's real fallen-over art.
-	if has_modifier("slippery"):
-		_draw_badge(Vector2(-12, 12), "S")
-	# Metronome: an "M" badge, but only while actually resting this turn --
-	# looks completely normal on its active turns. Placeholder until there's
-	# real art.
-	if has_modifier("metronome") and metronome_resting:
-		_draw_badge(Vector2(-12, 12), "M")
-	# Vampiric: a "V" badge -- capturing grants one bonus move. Placeholder
-	# until there's real icon art.
-	if has_modifier("vampiric"):
-		_draw_badge(Vector2(12, 12), "V")
-	# Martyr: an "X" badge -- if captured, the capturer dies too. Placeholder
-	# until there's real icon art.
-	if has_modifier("martyr"):
-		_draw_badge(Vector2(12, 12), "X")
-	# Chained: a "C" badge -- leashed to within CHAINED_LEASH squares of its
-	# starting square. Placeholder until there's real icon art.
-	if has_modifier("chained"):
-		_draw_badge(Vector2(12, 12), "C")
-	# Pacifist: an "N" badge -- can move, but never capture. Placeholder until
-	# there's real icon art.
-	if has_modifier("pacifist"):
-		_draw_badge(Vector2(12, 12), "N")
-	# Duelist: a "D" badge -- can only move by capturing. Placeholder until
-	# there's real icon art.
-	if has_modifier("duelist"):
-		_draw_badge(Vector2(12, 12), "D")
-	# Berserker: a "!" badge -- must capture if it can. Placeholder until
-	# there's real icon art.
-	if has_modifier("berserker"):
-		_draw_badge(Vector2(12, 12), "!")
-	# New upgrade/downgrade badges -- same placeholder style as the ones above.
-	if has_modifier("bodyguard"):
-		_draw_badge(Vector2(12, -12), "G")
-	if has_modifier("phoenix"):
-		_draw_badge(Vector2(12, -12), "R")
-	if has_modifier("inspire"):
-		_draw_badge(Vector2(-12, 12), "I")
-	if has_modifier("swap") and not swap_used:
-		_draw_badge(Vector2(-12, 12), "T")
-	if has_modifier("veteran"):
-		_draw_badge(Vector2(12, 12), str(RunState.veteran_kills.get(origin, 0)))
-	if has_modifier("sanctuary") and not sanctuary_used:
-		_draw_badge(Vector2(-12, 12), "H")
-	if has_modifier("headhunter"):
-		_draw_badge(Vector2(12, 12), "K")
-	if has_modifier("giant_slayer"):
-		_draw_badge(Vector2(12, 12), "^")
-	if has_modifier("herald"):
-		_draw_badge(Vector2(12, 12), "+")
-	if has_modifier("nest_egg"):
-		_draw_badge(Vector2(-12, 12), "E")
-	if has_modifier("pathfinder"):
-		_draw_badge(Vector2(-12, 12), "F")
-	if has_modifier("heirloom"):
-		_draw_badge(Vector2(-12, 12), "L")
-	if has_modifier("recall") and not recall_used:
-		_draw_badge(Vector2(-12, 12), "B")
-	if has_modifier("lone_wolf"):
-		_draw_badge(Vector2(-12, 12), "1")
-	if has_modifier("gambler"):
-		_draw_badge(Vector2(12, 12), "?")
-	if has_modifier("twin"):
-		_draw_badge(Vector2(-12, 12), "=")
-	if has_modifier("mimic"):
-		_draw_badge(Vector2(12, -12), "m")
-	if has_modifier("true_mimic"):
-		_draw_badge(Vector2(12, -12), "&")
-	if has_modifier("avenger"):
-		_draw_badge(Vector2(12, -12), "J")
-		if avenge_ready:
-			draw_arc(Vector2.ZERO, 16.0, 0.0, TAU, 32, Color(1, 0.45, 0.1, 1), 3.0)
-	if has_modifier("apprentice"):
-		_draw_badge(Vector2(12, 12), str(RunState.apprentice_captures.get(origin, 0)))
-	if has_modifier("cursed_gold"):
-		_draw_badge(Vector2(12, 12), "$")
-	if has_modifier("rusted"):
-		_draw_badge(Vector2(-12, 12), "r")
-	if has_modifier("wimp"):
-		_draw_badge(Vector2(12, 12), "w")
+		draw_rect(Rect2(-8, 13, 16, 2), bar)
+		draw_rect(Rect2(-8, 16, 16, 2), bar)
+	if has_modifier("avenger") and avenge_ready:
+		draw_arc(Vector2.ZERO, 16.0, 0.0, TAU, 32, Color(1, 0.45, 0.1, 1), 3.0)
 	if enchanted:
 		draw_arc(Vector2.ZERO, 16.0, 0.0, TAU, 32, Color(0.75, 0.3, 1, 1), 3.0)
 	# Sanctuary active this enemy turn: a cyan ring. Wimp one scare from
@@ -258,9 +188,47 @@ func _draw():
 	elif brittle_stage == 2:
 		draw_arc(Vector2.ZERO, 15.0, 0.0, TAU, 32, Color(1, 0.1, 0.1, 1), 3.0)
 
-# A small number badge: black text in a white circle with a black outline.
-func _draw_badge(c, text):
-	draw_circle(c, 6.0, Color(1, 1, 1))
+const TRAIT_SPOTS = [Vector2(12, 12), Vector2(12, -12), Vector2(12, 0), Vector2(0, 14)]
+const CURSE_SPOTS = [Vector2(-12, 12), Vector2(-12, 0)]
+const BADGES = {
+	"double": "2", "vampiric": "V", "avenger": "J", "berserker": "!", "duelist": "D", "swap": "T", "recall": "B",
+	"mimic": "m", "true_mimic": "&", "phoenix": "R", "zombie": "Z", "martyr": "X", "sanctuary": "H", "bodyguard": "G",
+	"inspire": "I", "giant_slayer": "^", "nest_egg": "E", "pathfinder": "F", "heirloom": "L", "lone_wolf": "1",
+	"gambler": "?", "twin": "=", "headhunter": "K", "herald": "+",
+	"thick_skin": "#", "buddy_system": "b", "stubborn": "u", "last_words": "W", "coward": "c", "decoy": "d",
+	"bully": "U", "trampler": "Y", "grudge": "g",
+	"petrify": "P", "atomic": "A", "slippery": "S", "metronome": "M", "chained": "C", "pacifist": "N",
+	"cursed_gold": "$", "rusted": "r", "wimp": "w", "traitor": "t", "time1": "1", "time2": "2", "slow_starter": "s",
+}
+
+# "" = nothing to show: racist has its own bars, and once-a-battle ones go when used.
+func _badge_text(id):
+	match id:
+		"veteran":
+			return str(RunState.veteran_kills.get(origin, 0))
+		"apprentice":
+			return str(RunState.apprentice_captures.get(origin, 0))
+		"swap":
+			return "" if swap_used else "T"
+		"recall":
+			return "" if recall_used else "B"
+		"sanctuary":
+			return "" if sanctuary_used else "H"
+		"stubborn":
+			return "" if moved else "u"
+		"coward":
+			return "" if coward_used else "c"
+		"decoy":
+			return "" if decoy_used else "d"
+		"trampler":
+			return "" if trample_used else "Y"
+		"grudge":
+			return "" if grudge_used else "g"
+	return BADGES.get(id, "")
+
+# A small badge: black text in a coloured circle with a black outline.
+func _draw_badge(c, text, color = Color(1, 1, 1)):
+	draw_circle(c, 6.0, color)
 	draw_arc(c, 6.0, 0.0, TAU, 24, Color(0, 0, 0), 1.5)
 	draw_string(ThemeDB.fallback_font, c + Vector2(-3, 4), text,
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0, 0, 0))

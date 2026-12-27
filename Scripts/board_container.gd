@@ -4,6 +4,7 @@ extends Node
 # native GDExtension on mobile (and desktop, once compiled) or falls back to the
 # stockfish.exe subprocess on desktop while the extension isn't built yet.
 
+const Progress = preload("res://Scripts/progress.gd")
 const MODE_SELECT_SCENE = preload("res://Scenes/mode_select.tscn")
 const CurseWheel = preload("res://Scripts/curse_wheel.gd")
 const GAME_OVER_SCENE = preload("res://Scenes/game_over.tscn")
@@ -82,6 +83,7 @@ func _exit_tree():
 
 var _gold_label: Label = null
 var _elo_bonus := 0  # floor effect (Sharp Mind), added to this battle's target
+var _target_elo := 0  # this battle's, before Chezzard's levels
 
 # Floating "Floor X/6 — Gold: N" counter, shown only during a run.
 func _setup_gold_hud():
@@ -96,7 +98,10 @@ func _setup_gold_hud():
 	_refresh_gold_label(RunState.gold)
 	RunState.gold_changed.connect(_refresh_gold_label)
 
-	# Debug / convenience: instantly win the current battle and continue the run.
+	# Debug: instantly win the current battle and continue the run. Not in
+	# exported release builds.
+	if not OS.is_debug_build():
+		return
 	var win_btn = Button.new()
 	win_btn.text = "Auto-Win"
 	win_btn.position = Vector2(16, 44)
@@ -107,6 +112,8 @@ func _setup_gold_hud():
 func _refresh_gold_label(total):
 	if is_instance_valid(_gold_label):
 		_gold_label.text = "Floor %d/%d   Gold: %d" % [RunState.floor, RunState.FLOOR_COUNT, total]
+		if RunState.trouble_on(1):
+			_gold_label.text += "   Trouble %d" % RunState.trouble
 
 
 func _show_mode_select():
@@ -130,10 +137,10 @@ func _on_test_shop(popup):
 	get_tree().change_scene_to_file("res://Scenes/shop.tscn")
 
 
-func _show_popup(text):
+func _show_popup(text, button = "Main Menu"):
 	var popup = GAME_OVER_SCENE.instantiate()
 	add_child(popup)
-	popup.set_result(text)
+	popup.set_result(text, button)
 
 
 func _on_game_over(text):
@@ -155,16 +162,31 @@ func _finish_game(won, text):
 	if not RunState.in_run:
 		_show_popup(text)
 		return
+	var foe = Globals.ENEMIES.get(RunState.current_enemy(), {})
+	if not RunState.finish_round(won):
+		RunState.test_hotseat = not computer_opponent
+		_show_popup("%s\nYou %d – %d %s" % [text, RunState.round_wins, RunState.round_losses, foe["name"]], "Next Round")
+		return
+	if RunState.rounds_needed() > 1 and not won:
+		text += "\nYou %d – %d %s" % [RunState.round_wins, RunState.round_losses, foe["name"]]
 	if won:
+		RunState.record_win(get_tree().get_nodes_in_group("white_pieces").all(func(p): return not p.dead), board.is_fast_win())
 		RunState.advance()
 		if RunState.is_complete():
+			RunState.record_run_end(true)
 			RunState.in_run = false
-			_show_popup("Run Complete! You beat Chezzard.")
+			_show_popup("Run Complete! You beat Chezzard." + _news())
 		else:
 			get_tree().change_scene_to_file("res://Scenes/shop.tscn")
 	else:
+		RunState.record_run_end(false)
 		RunState.in_run = false
-		_show_popup("Run Over — Floor %d" % RunState.floor)
+		_show_popup("Run Over — Floor %d\n%s" % [RunState.floor, text] + _news())
+
+
+func _news():
+	var news = Progress.take_news()
+	return "" if news == "" else "\n\nUnlocked!\n" + news
 
 
 func _on_mode_chosen(vs_computer, mode_id, popup):
@@ -183,15 +205,26 @@ func _on_mode_chosen(vs_computer, mode_id, popup):
 func _start_run_battle():
 	var m = RunState.test_battle() if RunState.test_mode else RunState.current_battle()
 	if m.has("desc"):
-		_add_battle_note(m["name"], m["desc"], Color(1.0, 0.9, 0.6))
+		var title = m["name"]
+		if RunState.rounds_needed() > 1:
+			title += "\nRound %d (you %d – %d them)" % [RunState.round_wins + RunState.round_losses + 1, RunState.round_wins, RunState.round_losses]
+		_add_battle_note(title, m["desc"], Color(1.0, 0.9, 0.6))
+	if not RunState.test_mode:
+		Progress.bump("met", RunState.current_enemy())
 	if RunState.test_mode:
 		if RunState.test_effect != "":
 			_apply_floor_effect(m, RunState.test_effect)
-	elif RunState.floor in RunState.WHEEL_FLOORS:
+	elif RunState.round_effect != "":
+		_apply_floor_effect(m, RunState.round_effect)  # one spin covers every round
+	elif RunState.wheel_spins():
 		var wheel = CurseWheel.new()
 		wheel.slices = RunState.wheel_slices(m)
 		add_child(wheel)
-		_apply_floor_effect(m, await wheel.finished)
+		RunState.round_effect = await wheel.finished
+		_apply_floor_effect(m, RunState.round_effect)
+	if not RunState.road_perks.is_empty():
+		RunState.apply_road_perks(m)
+		_add_battle_note("From the road", RunState.road_perks["note"], Color(0.80, 0.60, 1.0))
 	current_variant = GameModes.apply_config(board, m)
 	# Debug: test_hotseat (set by the shop's "Test vs Human" button) plays
 	# this one battle human-vs-human instead of vs the AI, so an upgraded
@@ -199,12 +232,15 @@ func _start_run_battle():
 	var vs_computer = not RunState.test_hotseat
 	RunState.test_hotseat = false
 	_configure_and_start(m, vs_computer)
+	if board.spins_wheel:
+		show_spin("")
 
 
 # Apply a rolled effect and keep it on screen for the whole battle.
 func _apply_floor_effect(m, id):
 	var e = Globals.EFFECTS[id]
-	var landed = RunState.apply_effect(m, id)
+	var landed = not RunState.round_fizzled and RunState.apply_effect(m, id)
+	RunState.round_fizzled = not landed
 	if e["kind"] == "none":
 		return
 	_add_battle_note(e["name"], e["desc"] if landed else "Fizzled! (Cursebreaker)", CurseWheel.KIND_COLORS[e["kind"]][0].lightened(0.5))
@@ -231,14 +267,34 @@ func _add_battle_note(title, desc, color):
 	return label
 
 
-var _spell_label: Label = null
+var _spin_label: Label = null
 
-# The spell Chezzard just cast, until he moves again.
-func show_spell(text):
-	if _spell_label == null:
-		_spell_label = _add_battle_note("", "", Color(0.85, 0.6, 1.0))
-		_spell_label.add_theme_font_size_override("font_size", 20)
-	_spell_label.text = text
+# Chezzard's level, and what his wheel just did, until he moves again.
+func show_spin(text):
+	if _spin_label == null:
+		_spin_label = _add_battle_note("", "", Color(0.85, 0.6, 1.0))
+		_spin_label.add_theme_font_size_override("font_size", 20)
+	_spin_label.text = "Level %d\n%s" % [board.chezzard_level, text]
+	show_gear()
+
+
+var _gear_label: Label = null
+
+# Chezzard's relics and upgraded pieces, as they are right now.
+func show_gear():
+	if _gear_label == null:
+		_gear_label = _add_battle_note("", "", Color(0.75, 0.80, 1.0))
+	var lines = []
+	for id in board.enemy_relics:
+		if id not in board.enemy_relics_used:
+			lines.append("%s: %s" % [Globals.RELICS[id]["name"], Globals.CHEZZARD_RELICS[id]["desc"]])
+	for p in get_tree().get_nodes_in_group("black_pieces" if player_white else "white_pieces"):
+		if p.dead:
+			continue
+		for mod in p.piece_modifiers:
+			if Globals.CHEZZARD_UPGRADES.has(mod) and not (mod == "sanctuary" and p.sanctuary_used):
+				lines.append("%s %s, %s: %s." % [board._type_name(p.piece_type), p.chess_position, mod.capitalize(), Globals.CHEZZARD_UPGRADES[mod]])
+	_gear_label.text = "" if lines.is_empty() else "He has:\n" + "\n".join(lines)
 
 
 # Build and launch a battle from a mode/battle config dict.
@@ -251,7 +307,7 @@ func _configure_and_start(m, vs_computer):
 	# owned during a run (relics don't exist outside a run, so a standalone
 	# "vs Computer" game from mode-select always gets exactly 1). Hotseat
 	# games never consult this (see board.undo()).
-	board.undo_charges_remaining = 1
+	board.undo_charges_remaining = m.get("undo_base", 1)
 	if RunState.in_run and RunState.has_relic("mulligan"):
 		board.undo_charges_remaining += 1
 	if m.get("no_undo", false):
@@ -264,6 +320,8 @@ func _configure_and_start(m, vs_computer):
 	else:
 		pl = VariantBuilder.layout_to_placements(m.get("layout", GameModes.default_layout()), board.width)
 	var defectors = _apply_traitors(pl)
+	if m.has("enemy_upgrades"):
+		_hand_out_upgrades(pl, m["enemy_upgrades"])
 	var enum_to_char
 	if m.get("generated", false):
 		# Build a fresh variants.ini from the roster (explicit, else just the pieces
@@ -272,7 +330,17 @@ func _configure_and_start(m, vs_computer):
 		for e in m.get("extra_roster", []):  # pieces that can turn up mid-battle
 			if e not in roster:
 				roster.append(e)
-		var build = VariantBuilder.build(roster, board.length, "generated", m.get("rules", []), m.get("royal_count", 1), board.width)
+		var rules = m.get("rules", []).duplicate()
+		if board.petrified_mode and board.stone_lasts == 0:
+			# Tell the engine too, or the AI trades pieces without knowing the
+			# capturer turns to stone for good. Not when it wakes up again (Medusa):
+			# then a capture costs nothing lasting, and normal chess is closer.
+			var stone = "petrifyOnCaptureTypes = "
+			for e in roster:
+				if not Globals.is_royal(e) and not Globals.is_pawn_type(e):
+					stone += "{%d}" % e
+			rules.append(stone)
+		var build = VariantBuilder.build(roster, board.length, "generated", rules, m.get("royal_count", 1), board.width)
 		_variant_path_override = VariantBuilder.write_variant_file(build["text"])
 		current_variant = build["variant"]
 		Globals.set_active_char_map(build["char_to_enum"], build["enum_to_char"])
@@ -289,6 +357,18 @@ func _configure_and_start(m, vs_computer):
 	if not defectors.is_empty():
 		board.flash_message("Traitor! Your %s defected to the enemy" % ", ".join(defectors))
 	_init_engine()
+
+
+# Chezzard's upgraded pieces: random ones, not his king, Queen or pawns.
+func _hand_out_upgrades(pl, count):
+	var E = Globals.Piece_Type_ENUMs
+	var mine = pl.filter(func(p): return not p.get("white", true) and not p.has("modifiers") \
+		and not Globals.is_royal(p["piece"]) and not Globals.is_pawn_type(p["piece"]) and p["piece"] not in [E.QUEEN, E.AMAZON])
+	mine.shuffle()
+	var ids = Globals.CHEZZARD_UPGRADES.keys()
+	ids.shuffle()
+	for i in mini(count, mini(mine.size(), ids.size())):
+		mine[i]["modifiers"] = [ids[i]]
 
 
 # Traitor modifier: each tagged (non-royal) White piece rolls once per battle
@@ -363,10 +443,9 @@ func _init_engine():
 		var target_elo = RunState.floor_elo(RunState.floor) + _elo_bonus
 		if RunState.has_relic("sleeping_draught"):
 			target_elo -= 100
-		var uci_elo = RunState.elo_to_uci_elo(target_elo)
+		_target_elo = target_elo
 		send_to_stockfish("setoption name UCI_LimitStrength value true")
-		send_to_stockfish("setoption name UCI_Elo value " + str(uci_elo))
-		Globals.dprint("[difficulty] floor %d (%s) target Elo %d -> UCI_Elo %d" % [RunState.floor, RunState.difficulty_tier, target_elo, uci_elo])
+		update_elo()
 
 	if board.generated_fen_string.length() > 0:
 		# Use the generated FEN (stones become "*" wall squares the engine respects).
@@ -388,6 +467,17 @@ func _init_engine():
 	timer.timeout.connect(perft)
 	add_child(timer)
 	timer.start()
+
+
+# Chezzard gets stronger with each level, mid-fight (and undo takes it back).
+func update_elo():
+	if not RunState.in_run:
+		return
+	var elo = _target_elo
+	if board.spins_wheel:
+		elo += Globals.CHEZZARD_ELO[board.chezzard_level - 1] + board.chezzard_extra_elo
+	send_to_stockfish("setoption name UCI_Elo value " + str(RunState.elo_to_uci_elo(elo)))
+	Globals.dprint("[difficulty] floor %d (%s) target Elo %d" % [RunState.floor, RunState.difficulty_tier, elo])
 
 
 # Copy the bundled variants.ini to a real filesystem path so the native engine
@@ -435,9 +525,11 @@ func _on_engine_line(line: String) -> void:
 				return  # no legal move (mate/stalemate) — game-over/cascade handles it
 			thread_timer.start()
 			await thread_timer.timeout
+			if board.game_over_emitted:
+				return  # e.g. a draw was called on the position it was thinking about
 
 			var winning = board.third_check_move()
-			if not winning.is_empty():
+			if not winning.is_empty() and not board._banned(board.get_piece(winning[0]), winning[1]):
 				board.call_deferred("move", winning[0], winning[1])
 				return
 
@@ -458,13 +550,17 @@ func _on_engine_line(line: String) -> void:
 
 	# End of the perft listing -> publish the collected legal moves.
 	if line.begins_with("Nodes searched"):
+		pending_perfts = maxi(0, pending_perfts - 1)
 		if not promotion:
 			board.call_deferred("on_perft_done", legal_moves.duplicate(), line == "Nodes searched: 0")
 		legal_moves.clear()
 		return
 
 
+var pending_perfts := 0  # legal-move queries the engine hasn't answered yet
+
 func perft():
+	pending_perfts += 1
 	send_to_stockfish("go perft 1")
 
 

@@ -5,12 +5,15 @@ extends Node
 signal gold_changed(total)
 
 const FLOOR_COUNT = 6
+const Progress = preload("res://Scripts/progress.gd")
 const WHEEL_FLOORS = [3, 5]  # floors where Chezzard spins his wheel first
 
 var gold := 0
 var floor := 0
 var in_run := false
 var lost_origins := []     # army start-squares lost permanently (e.g. blood deaths)
+var pressed = null         # Press Gang: the piece type fighting for you next
+var lost_pieces := []      # type of every piece lost for good this run, even if its slot was refilled (the Collector)
 var army := {}             # persistent white layout { rank: [cells] }
 var relics := []           # owned relic ids (run-wide passives, see Globals.RELICS)
 var test_mode := false     # debug: shop shows every card/relic, no rolling/filtering, repeat buys allowed
@@ -21,6 +24,14 @@ var test_hotseat := false  # debug: next battle is human-vs-human instead of vs 
 var veteran_kills := {}    # army origin square -> captures made by a "veteran" piece this run
 var apprentice_captures := {}  # army origin square -> captures made by an "apprentice" piece this run
 var twins := {}            # army origin square -> its twin's origin square (both directions)
+var round_wins := 0        # rounds won / lost against this floor's enemy (Globals.ENEMIES "best_of")
+var round_losses := 0
+var round_effect := ""     # the wheel's effect, kept for every round against this enemy
+var round_fizzled := false # Cursebreaker stopped it
+var _roads := []           # this floor's two roads, once rolled (see roads())
+var road_perks := {}       # what a "?" did to the coming fight (road_perk())
+var seen_events := []      # "?" encounters already met this run
+var cards_used_floor := -1 # Marked Cards: the floor whose shop already used its swap
 var dice_used_floor := -1  # Loaded Dice: the floor whose shop already used its free reroll
 
 # --- AI difficulty (Elo) ---
@@ -30,6 +41,8 @@ var dice_used_floor := -1  # Loaded Dice: the floor whose shop already used its 
 const SETTINGS_PATH = "user://settings.cfg"
 var difficulty_tier := "intermediate"  # a Globals.ELO_TIERS key, or "manual"
 var manual_elo := 1200                 # only read when difficulty_tier == "manual"
+var army_id := "court"                 # Globals.ARMIES id for the next run (run_setup.gd)
+var trouble := 0                       # how many of Globals.TROUBLES are on
 
 
 func _ready():
@@ -40,12 +53,18 @@ func _ready():
 	if tier == "manual" or Globals.ELO_TIERS.has(tier):
 		difficulty_tier = tier
 	manual_elo = elo_to_uci_elo(int(cfg.get_value("run", "manual_elo", manual_elo)))
+	trouble = clampi(int(cfg.get_value("run", "trouble", 0)), 0, Progress.max_trouble())
+	var picked = cfg.get_value("run", "army", army_id)
+	if Globals.ARMIES.has(picked) and Progress.is_unlocked(picked):
+		army_id = picked
 
 
 func save_settings():
 	var cfg = ConfigFile.new()
 	cfg.set_value("run", "difficulty_tier", difficulty_tier)
 	cfg.set_value("run", "manual_elo", manual_elo)
+	cfg.set_value("run", "trouble", trouble)
+	cfg.set_value("run", "army", army_id)
 	cfg.save(SETTINGS_PATH)
 
 
@@ -56,12 +75,31 @@ func start_run():
 	floor = 1
 	gold = 0
 	lost_origins = []
+	lost_pieces = []
+	pressed = null
 	relics = []
 	veteran_kills = {}
 	apprentice_captures = {}
 	twins = {}
 	dice_used_floor = -1
-	army = _default_army()
+	cards_used_floor = -1
+	_roads = []
+	road_perks = {}
+	seen_events = []
+	_reset_rounds()
+	var picked = Globals.ARMIES[army_id]
+	army = picked["layout"].duplicate(true)
+	gold = picked.get("gold", 0)
+	for i in picked.get("relics", 0):
+		add_relic(Progress.relics().filter(func(r): return not has_relic(r)).pick_random())
+	if trouble_on(4):
+		var slots = army_slots()
+		slots.shuffle()
+		for s in slots:
+			var c = RoadEvents.curse_for("", s["piece"], [])
+			if c != "" and not Globals.is_pawn_type(s["piece"]) and not (army[s["rank"]][s["file"]] is Dictionary and army[s["rank"]][s["file"]].has("modifiers")):
+				add_modifier(s["rank"], s["file"], c)
+				break
 	enemies = _roll_enemies()
 	gold_changed.emit(gold)
 
@@ -81,18 +119,194 @@ func start_test_shop():
 	floor = 1
 	gold = 99999
 	lost_origins = []
+	lost_pieces = []
+	pressed = null
 	relics = []
 	veteran_kills = {}
 	apprentice_captures = {}
 	twins = {}
 	dice_used_floor = -1
+	cards_used_floor = -1
+	_roads = []
+	road_perks = {}
+	seen_events = []
+	_reset_rounds()
 	army = _default_army()
 	enemies = _roll_enemies()
 	gold_changed.emit(gold)
 
 
+# Only real runs count towards anything in Progress, not the Test Shop.
+func _real_run():
+	return in_run and not test_mode
+
+
+func trouble_on(level):
+	return _real_run() and trouble >= level
+
+
+func took_deal():
+	if _real_run():
+		Progress.bump("stats", "deals")
+
+
+# The floor's enemy is beaten ("flawless": without losing a piece, "fast": within
+# 20 moves).
+func record_win(flawless, fast):
+	if not _real_run():
+		return
+	Progress.bump("beaten", current_enemy())
+	if flawless:
+		Progress.bump("stats", "flawless")
+	if fast:
+		Progress.bump("stats", "fast")
+
+
+func record_run_end(won):
+	if not _real_run():
+		return
+	Progress.bump("stats", "wins" if won else "losses")
+	if won:
+		Progress.raise_to("armies", army_id, trouble + 1)
+		if trouble == Progress.max_trouble() and trouble < Globals.TROUBLES.size():
+			Progress.raise_to("stats", "trouble", trouble + 1)
+			Progress.add_news("Trouble %d: %s" % [trouble + 1, Globals.TROUBLES[trouble]])
+
+
+func wheel_spins():
+	return floor in WHEEL_FLOORS or (trouble_on(2) and floor >= 2)
+
+
+# --- Rounds (an enemy with "best_of") ---
+func _reset_rounds():
+	round_wins = 0
+	round_losses = 0
+	round_effect = ""
+	round_fizzled = false
+
+
+func rounds_needed():
+	return int(Globals.ENEMIES.get(current_enemy(), {}).get("best_of", 1) / 2) + 1
+
+
+# Would winning the round being played beat this enemy?
+func on_match_point():
+	return not in_run or round_wins + 1 >= rounds_needed()
+
+
+# Count a finished round. True once somebody has won enough of them.
+func finish_round(won):
+	if won:
+		round_wins += 1
+	else:
+		round_losses += 1
+	return maxi(round_wins, round_losses) >= rounds_needed()
+
+
+# --- The road to the next floor (road.gd) ---
+# Two enemies you haven't fought yet, as {"enemy", "event"}: easy ones early on,
+# then an easier one against a harder one. One road has a "?" on it.
+# Rolled once per floor, so looking and going back to the shop changes nothing.
+const ROAD_TIERS = {2: [1, 1], 3: [1, 2], 4: [2, 3], 5: [2, 3]}  # floor -> danger of each road
+
+const COLLECTOR_NEEDS = 5  # pieces lost for good before he shows up
+
+func has_roads():
+	return not test_mode and ROAD_TIERS.has(floor)
+
+
+func roads():
+	if _roads.is_empty():
+		var left = Globals.ENEMIES.keys().filter(func(id): return id not in ["chezzard", "collector"] and id not in enemies.slice(0, floor - 1))
+		for tier in ROAD_TIERS[floor]:
+			if trouble_on(6) and floor >= 3:
+				tier = mini(tier + 1, 3)
+			left.shuffle()
+			left.sort_custom(func(a, b): return absi(Globals.ENEMIES[a]["tier"] - tier) < absi(Globals.ENEMIES[b]["tier"] - tier))
+			var tied = left.filter(func(id): return Globals.ENEMIES[id]["tier"] == Globals.ENEMIES[left[0]]["tier"])
+			var id = _least("met", tied)  # ones you know least about first
+			left.erase(id)
+			_roads.append({"enemy": id, "event": ""})
+		# The Collector is rare enough: once he can come, he does, until you fight him.
+		if lost_pieces.size() >= COLLECTOR_NEEDS and "collector" not in enemies.slice(0, floor - 1):
+			_roads[1]["enemy"] = "collector"
+		var events = RoadEvents.available().filter(func(e): return e not in seen_events)
+		if not events.is_empty():
+			_roads.pick_random()["event"] = _least("counts", events)
+		_roads.shuffle()
+	return _roads
+
+
+func take_road(road):
+	enemies[floor - 1] = road["enemy"]
+	road_perks = {}
+	if road["event"] == "":
+		return
+	# The shop may have changed what this one needs, and some depend on the enemy.
+	var events = RoadEvents.available()
+	if road["event"] not in events:
+		road["event"] = _least("counts", events.filter(func(e): return e not in seen_events))
+	seen_events.append(road["event"])
+	Progress.bump("counts", road["event"])
+
+
+# --- "?" encounters ---
+const RoadEvents = preload("res://Scripts/road_events.gd")
+
+# One of the ids the player has seen least across every run (a Progress section),
+# so you meet them all before any repeats.
+func _least(section, ids):
+	var least = ids.map(func(id): return Progress.count(section, id)).min()
+	return ids.filter(func(id): return Progress.count(section, id) == least).pick_random()
+
+
+# Something an encounter does to the coming fight, with the line shown beside the
+# board. Lasts for every round of it. "elo", "remove" (a piece type the enemy
+# starts one short of), "hollow_crown" or "win_bonus" (gold).
+func road_perk(key, value, note):
+	road_perks[key] = value
+	road_perks["note"] = note
+
+
+func apply_road_perks(cfg):
+	cfg["elo_bonus"] = cfg.get("elo_bonus", 0) + road_perks.get("elo", 0)
+	if road_perks.has("hollow_crown"):
+		cfg["brittle_curse"] = true
+	if road_perks.has("remove"):
+		var row = cfg["layout"]["black"][8]
+		if row is Array and road_perks["remove"] in row:
+			row[row.find(road_perks["remove"])] = null
+
+
+# Which pieces a spy could keep out of the coming fight. Never a rook: castling
+# expects those to be there.
+func spy_targets():
+	if enemies[floor - 1] == "gambler":
+		return []  # his pieces aren't dealt until the fight starts
+	var row = enemy_battle(enemies[floor - 1])["layout"]["black"].get(8)
+	var E = Globals.Piece_Type_ENUMs
+	return [E.KNIGHT, E.BISHOP].filter(func(t): return row is Array and t in row)
+
+
+func piece_at(rank, file):
+	var cell = army[rank][file]
+	return cell["piece"] if cell is Dictionary else cell
+
+
+# What beating this enemy on this floor pays, before relics.
+func win_gold(id):
+	return (60 if trouble_on(1) else 75) + 15 * floor + 25 * (Globals.ENEMIES.get(id, {}).get("tier", 1) - 1 if floor < FLOOR_COUNT else 0)
+
+
+func current_enemy():
+	return test_enemy if test_mode else enemies[floor - 1]
+
+
 func advance():
 	floor += 1
+	_reset_rounds()
+	_roads = []
+	road_perks = {}
 	if has_relic("war_chest"):
 		add_gold(15, "war_chest")
 	# Field Medic: advance() only runs after a won battle, so this is "after
@@ -102,6 +316,11 @@ func advance():
 		add_pawn(slot["rank"], slot["file"])
 		print("[run] Field Medic restored the slot at %s" % slot["origin"])
 	_graduate_apprentices()
+	if has_relic("giants_belt"):
+		var short = army_slots().filter(func(s): return Globals.BIG_UPGRADES.has(s["piece"]) and not Globals.is_royal(s["piece"]))
+		if not short.is_empty():
+			var s = short.pick_random()
+			transform(s["rank"], s["file"], Globals.BIG_UPGRADES[s["piece"]])
 
 
 # Apprentice modifier: enough captures and the short piece grows up (the same
@@ -140,6 +359,8 @@ func has_relic(id):
 func add_relic(id):
 	if id not in relics:
 		relics.append(id)
+		if _real_run():
+			Progress.bump("relics", id)
 
 
 func is_complete():
@@ -148,8 +369,27 @@ func is_complete():
 
 func add_gold(amount, reason = ""):
 	gold += amount
+	if _real_run():
+		Progress.raise_to("stats", "most_gold", gold)
 	gold_changed.emit(gold)
 	print("[gold] +%d (%s) -> %d total" % [amount, reason, gold])
+
+
+# Everything about the run that a move in battle can change, for the board's undo.
+const _BATTLE_STATE = ["gold", "lost_origins", "lost_pieces", "relics", "army", "veteran_kills", "apprentice_captures", "twins", "pressed"]
+
+func battle_snapshot():
+	var out = {}
+	for n in _BATTLE_STATE:
+		var v = get(n)
+		out[n] = v.duplicate(true) if v is Array or v is Dictionary else v
+	return out
+
+
+func restore_battle(snap):
+	for n in snap:
+		set(n, snap[n].duplicate(true) if snap[n] is Array or snap[n] is Dictionary else snap[n])
+	gold_changed.emit(gold)
 
 
 # A piece permanently removed from the run army (e.g. a blood piece that died,
@@ -165,7 +405,12 @@ func lose_piece(origin):
 		relics.erase("insurance_policy")
 		print("[run] Insurance Policy saved the piece from %s (relic consumed)" % origin)
 		return
+	var cell = army_cell(origin)
+	if cell != null:
+		lost_pieces.append(cell["piece"] if cell is Dictionary else cell)
 	lost_origins.append(origin)
+	if has_relic("finders_fee"):
+		add_gold(30, "finders_fee")
 	_break_twins(origin)
 	apprentice_captures.erase(origin)
 	veteran_kills.erase(origin)  # whatever refills this slot later starts fresh
@@ -187,10 +432,10 @@ func growth_slots():
 	return slots
 
 
-func grow_pawn(file: int, short: bool) -> void:
+func grow_piece(file: int, piece_type: int) -> void:
 	if not army.has(GROWTH_ROW):
 		army[GROWTH_ROW] = [null, null, null, null, null, null, null, null]
-	army[GROWTH_ROW][file] = Globals.Piece_Type_ENUMs.SHORTPAWN if short else Globals.Piece_Type_ENUMs.PAWN
+	army[GROWTH_ROW][file] = piece_type
 
 
 # --- Lost-slot recovery (shop "Refill Pawn" card) ---
@@ -214,11 +459,13 @@ func add_pawn(rank, file):
 	army[rank][file] = Globals.Piece_Type_ENUMs.SHORTPAWN
 
 
-# Hamlet King first, Chezzard last, and a random draw (no repeats) in between.
+# Hamlet King first, Chezzard last. The random draw in between is only a stand-in:
+# take_road() puts your own pick there.
 func _roll_enemies():
 	var pool = Globals.ENEMIES.keys()
 	pool.erase("hamlet_king")
 	pool.erase("chezzard")
+	pool.erase("collector")
 	pool.shuffle()
 	return ["hamlet_king"] + pool.slice(0, FLOOR_COUNT - 2) + ["chezzard"]
 
@@ -226,6 +473,7 @@ func _roll_enemies():
 # Battle config for the current floor: your army vs the floor's enemy.
 func current_battle():
 	var cfg = enemy_battle(enemies[floor - 1])
+	_apply_trouble(cfg)
 	_apply_relic_battle_effects(cfg)
 	return cfg
 
@@ -257,15 +505,144 @@ func enemy_battle(id):
 		"hydra":
 			cfg["head_of_snake_white"] = false
 			cfg["head_of_snake_black"] = true
+		"goblin_horde":
+			cfg["enemy_flees_at"] = Globals.GOBLINS_FLEE_AT
+		"medusa":
+			cfg["petrify_player_only"] = true  # it's her curse: her own pieces are safe
+			cfg["stone_lasts"] = Globals.STONE_LASTS
 		"bomber":
 			_match_bomber_royals(cfg)
-		"chezzard":
-			# A plain army that won't stay plain: see Globals.SPELLS. No castling,
-			# since his rooks may not be rooks any more.
-			cfg["spells"] = true
+		"stable_master":
+			cfg["layout"]["black"] = {
+				8: [E.KNIGHTRIDER, E.KNIGHT, E.CAMEL, E.KNIGHTRIDER, E.KING, E.CAMEL, E.KNIGHT, E.KNIGHTRIDER], 7: E.PAWN}
+			cfg["own_army"] = true
+		"giants":
+			cfg["layout"]["black"] = {8: [null, null, E.CHANCELLOR, E.AMAZON, E.KING, E.ARCHBISHOP, null, null], 7: E.PAWN}
 			cfg["disable_black_castling"] = true
-			cfg["extra_roster"] = Globals.SPELL_PIECES + [E.PAWN]
+			cfg["own_army"] = true
+		"doppelganger":
+			var copy = {}
+			for slot in army_slots():
+				var row = copy.get_or_add(9 - slot["rank"], [null, null, null, null, null, null, null, null])
+				row[slot["file"]] = slot["piece"]
+			cfg["layout"]["black"] = copy
+			cfg["disable_black_castling"] = true
+			cfg["own_army"] = true
+		"queen_mother":
+			cfg["layout"]["black"] = {
+				8: [E.SHORTROOK, E.MULE, E.QUEEN, E.QUEEN, E.QUEEN, E.SHORTBISHOP, E.MULE, E.SHORTROOK], 7: E.SHORTPAWN}
+			cfg["disable_black_castling"] = true
+			cfg["unroyal"] = true
+			cfg["enemy_needs_queens"] = true
+			cfg["own_army"] = true
+		"gambler":
+			for side in ["white", "black"]:
+				for rank in cfg["layout"][side]:
+					var row = cfg["layout"][side][rank]
+					if row is Array:
+						cfg["layout"][side][rank] = row.map(_deal_piece)
+			cfg["disable_white_castling"] = true
+			cfg["disable_black_castling"] = true
+			cfg["own_army"] = true
+		"collector":
+			var front = [null, null, null, null, null, null, null, null]
+			var taken = lost_pieces.duplicate()
+			taken.sort_custom(func(a, b): return Globals.piece_value(a) > Globals.piece_value(b))
+			var files = [3, 4, 2, 5, 1, 6, 0, 7]  # the best ones in the middle
+			for i in mini(taken.size(), 8):
+				front[files[i]] = taken[i]
+			cfg["layout"]["black"] = {
+				8: [E.SHORTROOK, E.MULE, E.SHORTBISHOP, E.PRINCESS, E.KING, E.SHORTBISHOP, E.MULE, E.SHORTROOK], 7: E.PAWN, 6: front}
+			cfg["disable_black_castling"] = true
+			cfg["own_army"] = true
+		"chezzard":
+			# A plain army that won't stay plain: see chezzard_wheel.gd. No castling,
+			# since his rooks may not be rooks any more.
+			cfg["spins_wheel"] = true
+			cfg["disable_black_castling"] = true
+			cfg["extra_roster"] = Globals.WHEEL_PIECES + [E.PAWN, E.SHORTPAWN]
+			_pack_chezzard(cfg)
+	# Two Princes: both are royal, and a mated one turns to stone.
+	var royals = army_slots().filter(func(s): return Globals.is_royal(s["piece"])).size()
+	if royals > 1:
+		cfg["royal_count"] = maxi(cfg.get("royal_count", 1), royals)
+		cfg["stone_kings"] = true
 	return cfg
+
+
+# The Gambler, and the Marked Cards relic: a layout cell with its piece swapped for a different one worth about
+# the same. Kings and pawns stay; materials and modifiers stay with the square.
+func _deal_piece(cell):
+	if cell == null:
+		return null
+	var piece = cell["piece"] if cell is Dictionary else cell
+	if Globals.is_royal(piece) or Globals.is_pawn_type(piece):
+		return cell
+	var stuck = cell is Dictionary and "racist" in cell.get("modifiers", [])  # a colour-bound Knight could never move
+	var pool = Globals.WHEEL_PIECES.filter(func(t): return t != piece and not (stuck and t == Globals.Piece_Type_ENUMs.KNIGHT) and absf(Globals.piece_value(t) - Globals.piece_value(piece)) <= 1)
+	if pool.is_empty():
+		return cell
+	if cell is Dictionary:
+		var d = cell.duplicate(true)
+		d["piece"] = pool.pick_random()
+		return d
+	return pool.pick_random()
+
+
+func redeal(rank, file):
+	army[rank][file] = _deal_piece(army[rank][file])
+
+
+# Chezzard's own relics and upgrades, new ones every fight. The rest of what they do
+# is in board.gd (_his_relic()); board_container hands out the upgrades.
+func _pack_chezzard(cfg):
+	var E = Globals.Piece_Type_ENUMs
+	var types = army_slots().map(func(s): return s["piece"])
+	var pool = Globals.CHEZZARD_RELICS.keys().filter(func(id):
+		match id:
+			"cracked_mirror": return E.QUEEN in types
+			"siege_breaker": return E.KING in types and E.ROOK in types and not has_relic("siege_breaker")
+		return true)
+	pool.shuffle()
+	var relics_of_his = pool.slice(0, Globals.CHEZZARD_START_RELICS)
+	cfg["enemy_relics"] = relics_of_his
+	cfg["enemy_upgrades"] = Globals.CHEZZARD_START_UPGRADES
+	if "siege_breaker" in relics_of_his:
+		cfg["disable_white_castling"] = true
+	if "pawn_storm" in relics_of_his:
+		cfg["rules"] = cfg.get("rules", []) + ["doubleStepRegionBlack = *1 *2 *3 *4 *5 *6 *7 *8"]
+	if "cracked_mirror" in relics_of_his:
+		var white = cfg["layout"]["white"]
+		for rank in white:
+			for f in white[rank].size():
+				var cell = white[rank][f]
+				if cell is Dictionary and cell["piece"] == E.QUEEN:
+					white[rank][f] = cell.duplicate(true)  # never the run army itself
+					white[rank][f]["piece"] = E.PRINCESS
+				elif cell is int and cell == E.QUEEN:
+					white[rank][f] = E.PRINCESS
+
+
+# What the run's trouble level does to a fight (Globals.TROUBLES).
+func _apply_trouble(cfg):
+	var E = Globals.Piece_Type_ENUMs
+	var black = cfg["layout"]["black"]
+	var last = floor == FLOOR_COUNT
+	cfg["elo_bonus"] = (100 if trouble_on(3) else 0) + (100 if trouble_on(8) and last else 0)
+	if trouble_on(5):
+		cfg["undo_base"] = 0
+	if trouble_on(7):
+		# In front of the pawns, on the first free square nearest the middle.
+		var front = black.keys().min() - 1
+		for file in [3, 4, 2, 5]:
+			if cfg["layout"]["white"].get(front, [null, null, null, null, null, null, null, null])[file] == null:
+				var row = [null, null, null, null, null, null, null, null]
+				row[file] = E.KNIGHT
+				black[front] = row
+				break
+	if trouble_on(8) and last:
+		var back = black[8]
+		back[back.find(E.QUEEN)] = E.AMAZON
 
 
 # The piece type your army's king is right now (Prince, King, Royal Rook...).
@@ -282,16 +659,18 @@ func _army_royal():
 func _match_bomber_royals(cfg):
 	var E = Globals.Piece_Type_ENUMs
 	var royal = _army_royal()
-	if royal == E.KING:
-		royal = E.PSEUDOKING
+	var types = army_slots().map(func(s): return s["piece"]).filter(Globals.is_royal)
+	if royal == E.KING or types.any(func(t): return t != royal):
+		if royal == E.KING:
+			royal = E.PSEUDOKING
 		var white = cfg["layout"]["white"]
 		for rank in white:
 			for f in white[rank].size():
 				var cell = white[rank][f]
-				if cell is Dictionary and cell["piece"] == E.KING:
+				if cell is Dictionary and Globals.is_royal(cell["piece"]):
 					white[rank][f] = cell.duplicate()
 					white[rank][f]["piece"] = royal
-				elif not (cell is Dictionary) and cell == E.KING:
+				elif cell != null and not (cell is Dictionary) and Globals.is_royal(cell):
 					white[rank][f] = royal
 	cfg["layout"]["black"][8][4] = royal
 
@@ -322,8 +701,96 @@ func _apply_relic_battle_effects(cfg):
 		cfg["draws_favor_white"] = true
 	if has_relic("confusion_tactics"):
 		cfg["flip_black_king_queen"] = true
+	if has_relic("pawn_storm"):
+		cfg["rules"] = cfg.get("rules", []) + ["doubleStepRegionWhite = *1 *2 *3 *4 *5 *6 *7 *8"]
+	if has_relic("cracked_mirror"):
+		var E = Globals.Piece_Type_ENUMs
+		for rank in cfg["layout"]["black"]:
+			var row = cfg["layout"]["black"][rank]
+			if row is Array:
+				cfg["layout"]["black"][rank] = row.map(func(t): return E.PRINCESS if t == E.QUEEN else t)
+	if has_relic("stone_steps"):
+		var row = cfg["layout"]["white"].get(2, [])
+		for file in [3, 4]:
+			if file < row.size() and row[file] != null:
+				var d = row[file].duplicate(true) if row[file] is Dictionary else {"piece": row[file]}
+				if not Globals.is_royal(d["piece"]):
+					d["material"] = "iron"
+					row[file] = d
+	if has_relic("heir_apparent"):
+		cfg["extra_roster"] = cfg.get("extra_roster", []) + [Globals.Piece_Type_ENUMs.PRINCESS]
+	if has_relic("hydras_blood"):
+		cfg["extra_roster"] = cfg.get("extra_roster", []) + [Globals.Piece_Type_ENUMs.KING]  # what it crowns
+	if has_relic("trojan_horse") or has_relic("stolen_slice"):
+		cfg["extra_roster"] = cfg.get("extra_roster", []) + [Globals.Piece_Type_ENUMs.PAWN]
+	if has_relic("stolen_slice"):
+		# What the wheel's Shrink Ray can make of his pieces.
+		for rank in cfg["layout"]["black"]:
+			var row = cfg["layout"]["black"][rank]
+			for t in (row if row is Array else [row]):
+				for small in Globals.BIG_UPGRADES:
+					if t is int and Globals.BIG_UPGRADES[small] == t and not Globals.is_royal(small):
+						cfg["extra_roster"].append(small)
+	if has_relic("short_ladder"):
+		var rows = cfg.get("length", 8)
+		cfg["rules"] = cfg.get("rules", []) + ["promotionRegionWhite = *%d *%d" % [rows - 1, rows]]
+		cfg["promote_early"] = true
+	if has_relic("press_gang") and pressed != null:
+		_place_extra(cfg, pressed)
+	if has_relic("bribe"):
+		_bribe(cfg)
+	if has_relic("wrong_address"):
+		var E = Globals.Piece_Type_ENUMs
+		var swapped = {E.ROOK: E.BISHOP, E.BISHOP: E.ROOK, E.SHORTROOK: E.SHORTBISHOP, E.SHORTBISHOP: E.SHORTROOK}
+		for rank in cfg["layout"]["black"]:
+			var row = cfg["layout"]["black"][rank]
+			if row is Array:
+				cfg["layout"]["black"][rank] = row.map(func(t): return swapped.get(t, t) if t is int else t)
+	if has_relic("haunted_chair"):
+		cfg["extra_roster"] = cfg.get("extra_roster", []) + [Globals.Piece_Type_ENUMs.PAWN]  # what the block is made from
 	if has_relic("opening_book"):
 		cfg["opening_book"] = 1  # one bonus move = 2 moves before the enemy's first
+
+
+# An extra piece for this battle only (Press Gang, Bribe): on the first free square,
+# from the back row up (a pawn can't stand on the back row).
+func _place_extra(cfg, type):
+	var white = cfg["layout"]["white"]
+	for rank in ([2, 3] if Globals.is_pawn_type(type) else [1, 2, 3]):
+		var row = white.get_or_add(rank, [null, null, null, null, null, null, null, null])
+		if not (row is Array):
+			continue
+		for file in [3, 4, 2, 5, 1, 6, 0, 7]:
+			if file < row.size() and row[file] == null:
+				row[file] = type
+				cfg["origins"] = cfg.get("origins", {})
+				cfg["origins"]["%s%d" % [String.chr(97 + file), rank]] = ""
+				return true
+	return false
+
+
+# Bribe: a random enemy pawn leaves his side and starts on yours.
+func _bribe(cfg):
+	var black = cfg["layout"]["black"]
+	var pawns = []
+	for rank in black:
+		if black[rank] is int:  # one piece type for the whole rank
+			var full = []
+			full.resize(cfg.get("width", 8))
+			full.fill(black[rank])
+			black[rank] = full
+		if black[rank] is Array:
+			for file in black[rank].size():
+				var cell = black[rank][file]
+				if cell != null and Globals.is_pawn_type(cell["piece"] if cell is Dictionary else cell):
+					pawns.append([rank, file])
+	if pawns.is_empty():
+		return
+	var pick = pawns.pick_random()
+	var cell = black[pick[0]][pick[1]]
+	if _place_extra(cfg, cell["piece"] if cell is Dictionary else cell):
+		black[pick[0]] = black[pick[0]].duplicate()
+		black[pick[0]][pick[1]] = null
 
 
 # --- Floor effects (Globals.EFFECTS) ---
@@ -369,11 +836,12 @@ func _effect_eligible(id, cfg):
 		"mirror_match":
 			return back[3] != null and back[4] != null
 		"chess960":
-			return one_king  # it deals a standard back rank with one king
+			return one_king and not cfg.get("own_army", false)  # it deals a standard back rank with one king
 		"twin_crown":
 			# A second king would help the Hydra and the Mountain King, not you.
 			return one_king and E.QUEEN in enemy_back \
-				and not cfg.get("head_of_snake_black", false) and not cfg.get("koth", false)
+				and not cfg.get("head_of_snake_black", false) and not cfg.get("koth", false) \
+				and not cfg.get("stone_kings", false)
 	return true
 
 
@@ -405,7 +873,7 @@ func apply_effect(cfg, effect_id):
 		"gold_rush":
 			cfg["capture_gold_mult"] = 2
 		"sharp_mind":
-			cfg["elo_bonus"] = Globals.EFFECTS["sharp_mind"]["elo"]
+			cfg["elo_bonus"] = cfg.get("elo_bonus", 0) + Globals.EFFECTS["sharp_mind"]["elo"]
 		"no_takebacks":
 			cfg["no_undo"] = true
 	return true
@@ -419,7 +887,8 @@ func _apply_mirror_match_effect(cfg):
 	var d = row[3]
 	row[3] = row[4]
 	row[4] = d
-	cfg["origins"] = {"d1": "e1", "e1": "d1"}
+	cfg["origins"] = cfg.get("origins", {})
+	cfg["origins"].merge({"d1": "e1", "e1": "d1"})
 	cfg["disable_white_castling"] = true
 
 
@@ -541,16 +1010,8 @@ func _army_layout():
 	return out
 
 
-# Full 16-piece army, but every piece is the diminished "short" version --
-# mirrors a real back rank (rook/knight/bishop/queen/king/bishop/knight/rook)
-# using the short-piece family: Short Rook, Mule (knight slot), Short Bishop,
-# Princess (short queen), Prince (king slot). The shop builds these up from here.
 func _default_army():
-	var E = Globals.Piece_Type_ENUMs
-	return {
-		1: [E.SHORTROOK, E.MULE, E.SHORTBISHOP, E.PRINCESS, E.PRINCE, E.SHORTBISHOP, E.MULE, E.SHORTROOK],
-		2: [E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN, E.SHORTPAWN],
-	}
+	return Globals.ARMIES["court"]["layout"].duplicate(true)
 
 
 # --- AI difficulty (Elo) ---
@@ -618,9 +1079,21 @@ func add_modifier(rank, file, modifier):
 	if modifier == "apprentice" and modifier not in mods:
 		apprentice_captures.erase("%s%d" % [String.chr(97 + file), rank])
 	if modifier not in mods:
+		# One of each kind: the new one replaces the old. A twin's partner is freed with it.
+		if "twin" in mods and Globals.trait_kind(modifier) == "money":
+			_break_twins("%s%d" % [String.chr(97 + file), rank])
+		mods = mods.filter(func(m): return Globals.trait_kind(m) != Globals.trait_kind(modifier))
 		mods.append(modifier)
 	d["modifiers"] = mods
 	army[rank][file] = d
+
+
+func remove_modifier(rank, file, modifier):
+	var cell = army[rank][file]
+	if cell is Dictionary and modifier in cell.get("modifiers", []):
+		var d = cell.duplicate(true)
+		d["modifiers"].erase(modifier)
+		army[rank][file] = d
 
 
 # Twin card: tag both pieces and remember the pairing.
@@ -656,20 +1129,15 @@ func army_cell(origin):
 
 
 # True Mimic modifier: this army slot permanently becomes `new_piece`, spending the
-# tag. Returns the old cell so undo can put it back (null = nothing changed).
+# tag.
 func mimic(origin, new_piece):
 	var cell = army_cell(origin)
 	if not in_run or not (cell is Dictionary) or "true_mimic" not in cell.get("modifiers", []):
-		return null
+		return
 	var d = cell.duplicate(true)
 	d["piece"] = new_piece
 	d["modifiers"].erase("true_mimic")
-	set_army_cell(origin, d)
-	return cell
-
-
-func set_army_cell(origin, cell):
-	army[int(origin.substr(1))][origin.unicode_at(0) - "a".unicode_at(0)] = cell
+	army[int(origin.substr(1))][origin.unicode_at(0) - "a".unicode_at(0)] = d
 
 
 func transform(rank, file, new_piece):

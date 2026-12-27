@@ -107,7 +107,9 @@ func _on_computer_pressed() -> void:
 
 
 func _on_start_run_pressed() -> void:
-	start_run.emit()
+	var setup = preload("res://Scripts/run_setup.gd").new()
+	setup.start.connect(func(): start_run.emit())
+	add_child(setup)
 
 
 func _on_test_shop_pressed() -> void:

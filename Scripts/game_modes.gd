@@ -213,8 +213,9 @@ static func _build_modes():
 		# Petrified (v1): queen/rook/bishop/knight turn into an immobile,
 		# uncapturable wall on the square they just captured on -- king and
 		# pawns are unaffected, so pawns stay the only piece that can keep
-		# capturing all game. 100% client-side (board.gd's move()); no engine
-		# rule needed at all, unlike every other mode here.
+		# capturing all game. board.gd's move() makes the statues; the engine gets
+		# the same rule (petrifyOnCaptureTypes, see _configure_and_start) so the
+		# AI plays by it.
 		"petrified": {
 			"name": "Petrified",
 			"generated": true,
@@ -477,6 +478,8 @@ static func apply_config(board, m):
 	board.length = m.get("length", board.length)
 	board.three_check = m.get("three_check", false)
 	board.unroyal = m.get("unroyal", false)
+	board.enemy_flees_at = m.get("enemy_flees_at", 0)
+	board.enemy_needs_queens = m.get("enemy_needs_queens", false)
 	board.head_of_snake_white = m.get("head_of_snake_white", false)
 	board.head_of_snake_black = m.get("head_of_snake_black", false)
 	board.stone_kings = m.get("stone_kings", false)
@@ -488,10 +491,14 @@ static func apply_config(board, m):
 	board.blast_on_capture = m.get("blast_on_capture", false)
 	board.brittle_curse = m.get("brittle_curse", false)
 	board.petrified_mode = m.get("petrified_mode", false)
+	board.petrify_player_only = m.get("petrify_player_only", false)
+	board.stone_lasts = m.get("stone_lasts", 0)
 	board.necromancer = m.get("necromancer", false)
-	board.spells = m.get("spells", false)
+	board.spins_wheel = m.get("spins_wheel", false)
+	board.enemy_relics = m.get("enemy_relics", []).duplicate()
 	board.capture_gold_mult = m.get("capture_gold_mult", 1)
 	board.origin_overrides = m.get("origins", {})
+	board.promote_early = m.get("promote_early", false)
 	board.opening_book_moves = m.get("opening_book", 0)
 	if m.has("disable_white_castling"): board.disable_white_castling = m["disable_white_castling"]
 	if m.has("disable_black_castling"): board.disable_black_castling = m["disable_black_castling"]
@@ -531,7 +538,7 @@ static func apply_config(board, m):
 #   CHANCELLOR    rook + knight                             (builtin)
 #   AMAZON        queen + knight                            (builtin)
 #   EMPRESS       queen                                     Q
-#   GIRAFFE       (1,4) leaper                              G
+#   GIRAFFE       (3,3) leaper                              G
 #   KNIGHTRIDER   repeating knight leaps                     NN
 #
 # Specials (engine-affecting):
